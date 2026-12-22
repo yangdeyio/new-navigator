@@ -8,19 +8,13 @@ import {
   Menu,
   Button,
   Input,
-  List,
-  Avatar,
   Spin,
   Popconfirm,
   Checkbox,
-  Card,
   Modal,
-  Tooltip,
   Dropdown,
   Drawer,
-  Segmented,
-  Select,
-  Tag
+  Select
 } from 'ant-design-vue'
 
 const app = createApp(App)
@@ -40,19 +34,11 @@ register(Input.name, Input)
 register(Input.TextArea.name, Input.TextArea)
 register(Input.Password.name, Input.Password)
 register(Modal.name, Modal)
-register(Tooltip.name, Tooltip)
-register(List.name, List)
-register(List.Item.name, List.Item)
-register(List.Item.Meta.name, List.Item.Meta)
-register(Avatar.name, Avatar)
 register(Spin.name, Spin)
 register(Popconfirm.name, Popconfirm)
 register(Checkbox.name, Checkbox)
-register(Card.name, Card)
 register(Dropdown.name, Dropdown)
 register(Drawer.name, Drawer)
-register(Segmented.name, Segmented)
 register(Select.name, Select)
-register(Tag.name, Tag)
 
 app.mount('#app')

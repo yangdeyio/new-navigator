@@ -4,13 +4,11 @@
     <meta charset="utf-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width,initial-scale=1.0">
-    <link rel="stylesheet" href="/reset.css">
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3">
-    <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png?v=3">
-    <link rel="icon" href="/favicon.ico?v=3">
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=4">
+    <link rel="icon" href="./favicon.ico?v=4">
     <title>一览</title>
     <script>
-      // 首屏渲染前确定主题,避免浅色闪一下再变深色(与 composables/useTheme.ts 保持同一优先级)
+      // 首屏渲染前确定主题与壁纸状态，避免闪烁（与 composables/useTheme.ts 保持一致）
       ;(function () {
         var t
         try {
@@ -27,7 +25,7 @@
   </head>
   <body>
     <noscript>
-      <strong>navigator 在未启用 JavaScript 时无法正常工作。请启用 JavaScript 后再试。</strong>
+      <strong>一览在未启用 JavaScript 时无法正常工作。请启用 JavaScript 后再试。</strong>
     </noscript>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>

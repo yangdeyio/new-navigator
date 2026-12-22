@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Personal bookmark/navigator site, multi-user and login-required. Frontend lives in `client/` (Vue 3 + Vite + ant-design-vue 4); backend is Cloudflare Pages Functions (`client/functions/`) with a D1 database. Bookmark/message data is **no longer** in `client/src/Data/source.js` — that file only feeds the seed script now. Data is stored in D1, all scoped by `user_id`: `users`, `bookmarks`, `messages` (from `0001_init.sql`), plus `worklogs` and `collections` (from `0003_features.sql`).
+Personal bookmark/navigator site, multi-user and login-required. Frontend lives in `client/` (Vue 3 + Vite + ant-design-vue 4); backend is Cloudflare Pages Functions (`client/functions/`) with a D1 database. Bookmark data is **no longer** in `client/src/Data/source.js` — that file only feeds the seed script now. Data is stored in D1, all scoped by `user_id`: `users`, `bookmarks` (from `0001_init.sql`, extended with `token_version` & `pinned` in `0005_v03_upgrade.sql`), plus `worklogs` and `collections` (from `0003_features.sql`). The legacy cross-user `/message` board was retired in v0.3 (table left intact).
 
 ## Commands
 
@@ -28,7 +28,7 @@ Env vars/secrets on the Pages project:
 - `TURNSTILE_SECRET_KEY` — optional Turnstile check for register
 - D1 binding name: `DB` (database `navigator-db`; remote migrations: `npx wrangler d1 migrations apply navigator-db --remote`)
 
-Login/register are rate-limited by a D1 `auth_attempts` table (`0004_security.sql`): fixed 15-minute window, 5 failures per key (`login:<username>` / `register:<username>`), checked **before** PBKDF2 to avoid CPU-burn DoS; a 429 with `Retry-After` is returned once the window is exhausted, and a successful login/register resets the counter. Apply `0004_security.sql` to remote before deploying (`wrangler d1 migrations apply navigator-db --remote`).
+Login/register/password-change are rate-limited by a D1 `auth_attempts` table (`0004_security.sql`): fixed 15-minute window, checked **before** PBKDF2 to avoid CPU-burn DoS, using composite IP+username and per-IP keys (`login:<ip>:<username>`, `login-ip:<ip>`, `register:<ip>:<username>`, `register-ip:<ip>`, `password:<userId>`). Changing a password increments `users.token_version` (`0005_v03_upgrade.sql`) to invalidate prior sessions on other devices and re-issues a fresh cookie for the current device. Apply `0004_security.sql` and `0005_v03_upgrade.sql` to remote before deploying (`wrangler d1 migrations apply navigator-db --remote`).
 
 Local dev secrets live in `client/.dev.vars` (gitignored).
 
@@ -43,5 +43,5 @@ Vite-based: requires Node ≥ 20; `build` takes ~1 min. This machine's npm uses 
 ## Ant Design / routing conventions
 
 - ant-design-vue 4 is pure ESM. Components used must be explicitly imported and globally registered in `client/src/main.ts` (`register(Layout.name, ...)` pattern) or they silently log "Unknown custom element". Icons come from `@ant-design/icons-vue`, imported locally per component. Global `a-*` template usage is type-checked via the `GlobalComponents` augmentation in `src/antd.d.ts`.
-- Routing is **hash mode**: routes `/login` and `/register` (bare layout, `meta.public`), `/`, `/collect`, `/worklog`, `/message` (all require the session), plus a catch-all redirect to `/`. `App.vue` decides bare-vs-sidebar layout from `route.meta.public`. Data flows through `src/store/index.ts` — components never import `Data/source.js` at runtime.
+- Routing is **hash mode** with route-level lazy loading: routes `/login` and `/register` (bare layout, `meta.public`), `/`, `/collect`, `/worklog` (all require the session), plus a catch-all redirect to `/`. `App.vue` renders the Editorial Desk sidebar shell for authenticated routes and bare layout for `route.meta.public`. Data flows through `src/store/index.ts` — components never import `Data/source.js` at runtime.
 - Imports of `.vue` files need the explicit `.vue` extension (webpack-style extensionless imports don't resolve).

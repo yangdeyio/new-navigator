@@ -1,94 +1,160 @@
-// 全站设计 token:所有组件的样式只允许引用这里的语义变量,不允许写死颜色。
-// 两套主题对应 html[data-theme='light' | 'dark'],由 useTheme 在首屏前写入(见 index.html 内联脚本)。
+// 全站设计 token（方向 A：素纸案头 Editorial Desk）
+// 两套主题对应 html[data-theme='light' | 'dark']，由 useTheme 在首屏前写入。
 :root {
   color-scheme: light;
 
-  // 品牌色(靛蓝系,与照片背景的蓝紫色调呼应)
-  --accent: #4353e9;
-  --accent-hover: #5b6af0;
-  --accent-weak: rgba(67, 83, 233, 0.1);
+  // 地面与纸面层级：石膏灰框底 + 纯白内嵌工作面 + 1px 轻细边，零重阴影与毛玻璃
+  --ground: #f5f6f3;
+  --surface: #ffffff;
+  --raised: #f0f2ee;
+  --hover: #ebeee8;
+  --border: #e4e7e2;
+  --rule: #eef0ec;
+  --control: #cfd4cc;
 
-  // 页面兜底背景
-  --app-bg: #eef1f8;
+  // 文字三阶（均满足 WCAG AA 4.5:1+）
+  --text-1: #161816;
+  --text-2: #525752;
+  --text-3: #686e68;
 
-  // 层级 1:悬浮在背景上的玻璃面板
-  --panel-bg: rgba(255, 255, 255, 0.86);
-  --panel-blur: blur(18px);
-  --panel-border: rgba(255, 255, 255, 0.65);
-  --shadow-card: 0 8px 32px rgba(31, 41, 92, 0.1);
-  --radius-card: 16px;
+  // 主行动近黑 + 单一点缀松石青（控制在 <3% 面积）
+  --primary: #181a18;
+  --primary-ink: #ffffff;
+  --accent: #0f766e;
+  --accent-hover: #0d625c;
+  --accent-soft: #e6f4f2;
+  --accent-ink: #0c5c56;
 
-  // 层级 2:面板内部的卡片 / 输入 / 单元格
-  --surface-2: #ffffff;
-  --surface-2-border: rgba(15, 23, 42, 0.07);
-  --surface-2-hover: rgba(15, 23, 42, 0.03);
+  // 语义状态
+  --positive: #1f7a4c;
+  --positive-bg: #e5f6ec;
+  --warning: #92400e;
+  --warning-bg: #fef3c7;
+  --negative: #b42318;
+  --negative-bg: #fdecea;
 
-  // 文字
-  --text-1: rgba(17, 24, 39, 0.88);
-  --text-2: rgba(17, 24, 39, 0.62);
-  --text-3: rgba(17, 24, 39, 0.4);
+  // 兼容旧引用别名
+  --app-bg: var(--ground);
+  --panel-bg: var(--surface);
+  --panel-border: var(--border);
+  --surface-2: var(--raised);
+  --surface-2-border: var(--border);
+  --surface-2-hover: var(--hover);
+  --accent-weak: var(--accent-soft);
 
-  // 滚动条
-  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  // 尺寸与圆角体系
+  --radius-sheet: 12px;
+  --radius-card: 10px;
+  --radius-ctrl: 8px;
+  --sidebar-w: 228px;
+  --right-w: 288px;
+  --header-h: 56px;
 
-  // 顶栏高度
-  --header-h: 60px;
+  --scrollbar-thumb: rgba(22, 24, 22, 0.16);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 html[data-theme='dark'] {
   color-scheme: dark;
 
-  --accent: #7d8bff;
-  --accent-hover: #94a1ff;
-  --accent-weak: rgba(125, 139, 255, 0.2);
+  // 纯中性炭黑暗色（彻底去除蓝紫暗底）
+  --ground: #0c0d0e;
+  --surface: #141618;
+  --raised: #1c1f22;
+  --hover: #24282c;
+  --border: #25292e;
+  --rule: #1e2126;
+  --control: #3a4048;
 
-  --app-bg: #10104a;
+  --text-1: #f2f4f3;
+  --text-2: #a8b0aa;
+  --text-3: #8c948e;
 
-  // 深色毛玻璃:半透明深蓝面板 + 模糊,叠在照片背景上
-  --panel-bg: rgba(16, 21, 44, 0.6);
-  --panel-blur: blur(22px) saturate(140%);
-  --panel-border: rgba(255, 255, 255, 0.12);
-  --shadow-card: 0 10px 40px rgba(0, 0, 0, 0.35);
+  --primary: #f2f4f3;
+  --primary-ink: #111312;
+  --accent: #2dd4bf;
+  --accent-hover: #5eead4;
+  --accent-soft: #122a28;
+  --accent-ink: #5eead4;
 
-  --surface-2: rgba(255, 255, 255, 0.1);
-  --surface-2-border: rgba(255, 255, 255, 0.13);
-  --surface-2-hover: rgba(255, 255, 255, 0.16);
+  --positive: #3fc07a;
+  --positive-bg: #152b20;
+  --warning: #f59e0b;
+  --warning-bg: #2a2112;
+  --negative: #f87171;
+  --negative-bg: #2c1618;
 
-  --text-1: rgba(255, 255, 255, 0.9);
-  --text-2: rgba(255, 255, 255, 0.7);
-  --text-3: rgba(255, 255, 255, 0.45);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+}
 
-  --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+// 可选开启壁纸时，轻微降低画布背景不透明度让背景柔和透出，但绝不对整个容器设 opacity 降文字对比
+html[data-wallpaper='on'] {
+  --surface: rgba(255, 255, 255, 0.92);
+  --ground: rgba(245, 246, 243, 0.82);
+}
+
+html[data-theme='dark'][data-wallpaper='on'] {
+  --surface: rgba(20, 22, 24, 0.88);
+  --ground: rgba(12, 13, 14, 0.78);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
 }
 
 body {
-  margin: 0;
   font-family:
     -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'HarmonyOS Sans SC',
     'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
-  background: var(--app-bg);
+  background: var(--ground);
   color: var(--text-1);
+  font-size: 14px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
 
-// 共享面板配方:主页大面板、收藏/日志/留言面板、登录卡片都用它
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+// 共享素面卡片面板（用于登录/注册/独立内页）
 .app-panel {
-  opacity: 0.95;
-  background: var(--panel-bg);
-  -webkit-backdrop-filter: var(--panel-blur);
-  backdrop-filter: var(--panel-blur);
-  border: 1px solid var(--panel-border);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sheet);
 }
 
 // 内页统一容器宽度
 .page-container {
   width: 100%;
-  max-width: 760px;
+  max-width: 820px;
   margin: 0 auto;
-  padding: 28px 16px 56px;
+  padding: 24px 24px 48px;
   box-sizing: border-box;
+}
+
+@media (max-width: 768px) {
+  .page-container {
+    padding: 16px 16px 36px;
+  }
+}
+
+// 键盘焦点环（所有交互控件无障碍可见）
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 * {
@@ -96,11 +162,11 @@ body {
   scrollbar-color: var(--scrollbar-thumb) transparent;
 
   &::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 6px;
+    height: 6px;
   }
   &::-webkit-scrollbar-thumb {
-    border-radius: 4px;
+    border-radius: 3px;
     background: var(--scrollbar-thumb);
   }
   &::-webkit-scrollbar-track {

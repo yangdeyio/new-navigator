@@ -29,9 +29,10 @@ client/
 │   ├── auth.test.ts            # PBKDF2 / JWT / cookie 解析
 │   └── bookmarkHtml.test.ts    # Netscape 书签 HTML 解析器
 ├── migrations/
-│   ├── 0001_init.sql           # users / bookmarks / messages
+│   ├── 0001_init.sql           # users / bookmarks / messages（旧表保留）
 │   ├── 0003_features.sql       # worklogs / collections
-│   ├── 0004_security.sql       # auth_attempts（登录/注册频率限制）
+│   ├── 0004_security.sql       # auth_attempts（登录/注册/改密频率限制）
+│   ├── 0005_v03_upgrade.sql    # users.token_version + bookmarks.pinned
 │   └── 0002_seed.sql           # 由 seed 脚本生成，已 gitignore
 ├── scripts/import-source.mjs   # source.js → 0002_seed.sql
 ├── wrangler.toml               # D1 binding: DB → navigator-db
@@ -118,14 +119,18 @@ npm run dev              # 终端 B：前端在 5173，/api 自动代理到 8788
 | `GET /api/auth/config` | `{ allowRegister }`，页面据此决定是否显示注册入口 |
 | `POST /api/auth/password` | 改密（`currentPassword` + `newPassword` ≥ 8 位） |
 
-### bookmarks
+### bookmarks & meta
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/bookmarks` | 全部书签，按分类动态分组返回 |
-| `POST /api/bookmarks` | 新增书签（`href` 须 http(s) 且 ≤2048，`category` ≤64 字，`value` ≤120 字） |
-| `PUT /api/bookmarks/:id` | 更新书签 |
+| `GET /api/bookmarks` | 全部书签，按分类动态分组返回（含 `pinned`） |
+| `POST /api/bookmarks` | 新增书签（`href` 须 http(s) 且 ≤2048，`category` ≤64 字，`value` ≤120 字，支持 `pinned`） |
+| `PUT /api/bookmarks/:id` | 更新书签（支持改名、改网址、跨分类移动与置顶切换） |
 | `DELETE /api/bookmarks/:id` | 删除书签 |
 | `POST /api/bookmarks/import` | 批量导入（`{ bookmarks: [...] }`，单次 ≤2000 条，分类动态） |
+| `POST /api/bookmarks/reorder` | 保存单分类内的拖拽排序 |
+| `POST /api/bookmarks/batch` | 批量移动或批量删除书签 |
+| `PUT / DELETE /api/bookmarks/categories` | 重命名或删除整个分类 |
+| `GET /api/meta?url=...` | 抓取公网网页 `<title>` 与最佳 Favicon（严格 SSRF 防护 + 缓存） |
 
 ### collections
 | 方法与路径 | 说明 |
