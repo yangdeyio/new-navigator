@@ -1,28 +1,61 @@
 <template>
-  <div class="login-page">
+  <div class="auth-page">
+    <button
+      class="theme-corner-btn"
+      type="button"
+      :aria-label="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
+      :title="theme === 'dark' ? '切换到浅色' : '切换到深色'"
+      @click="toggleTheme"
+    >
+      <svg v-if="theme === 'dark'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="5" />
+        <line x1="12" y1="1" x2="12" y2="3" />
+        <line x1="12" y1="21" x2="12" y2="23" />
+        <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+        <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+        <line x1="1" y1="12" x2="3" y2="12" />
+        <line x1="21" y1="12" x2="23" y2="12" />
+        <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+        <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+      </svg>
+      <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+      </svg>
+    </button>
+
     <div class="auth-card app-panel">
       <div class="brand">
-        <LogoMark :size="34" />
-        <div class="logo">一览</div>
+        <LogoMark :size="32" />
+        <h1 class="logo">一览</h1>
       </div>
-      <div class="subtitle">一览无余，一触即达</div>
-      <a-input
-        v-model:value="username"
-        size="large"
-        placeholder="用户名"
-        @press-enter="submit"
-      >
-        <template #prefix><UserOutlined /></template>
-      </a-input>
-      <a-input-password
-        v-model:value="password"
-        size="large"
-        placeholder="密码"
-        @press-enter="submit"
-      >
-        <template #prefix><LockOutlined /></template>
-      </a-input-password>
-      <div class="error">{{ error }}</div>
+      <p class="subtitle">一览无余，一触即达</p>
+      <div class="field-group">
+        <label class="field-label" for="login-username">用户名</label>
+        <a-input
+          id="login-username"
+          v-model:value="username"
+          size="large"
+          autocomplete="username"
+          placeholder="请输入用户名"
+          @press-enter="submit"
+        >
+          <template #prefix><UserOutlined /></template>
+        </a-input>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="login-password">密码</label>
+        <a-input-password
+          id="login-password"
+          v-model:value="password"
+          size="large"
+          autocomplete="current-password"
+          placeholder="请输入密码"
+          @press-enter="submit"
+        >
+          <template #prefix><LockOutlined /></template>
+        </a-input-password>
+      </div>
+      <div class="error" role="alert">{{ error }}</div>
       <a-button
         class="submit"
         type="primary"
@@ -30,9 +63,11 @@
         block
         :loading="loading"
         @click="submit"
-      >登录</a-button>
+      >
+        登录
+      </a-button>
       <div class="hint">
-        <span v-if="!allowRegister">账号由管理员分配，暂不开放注册</span>
+        <span v-if="!allowRegister">账号由管理员分配，暂不开放自助注册</span>
         <router-link v-else class="link" to="/register">没有账号？立即注册</router-link>
       </div>
     </div>
@@ -45,10 +80,21 @@ import { UserOutlined, LockOutlined } from '@ant-design/icons-vue'
 import { store, login } from '../store'
 import LogoMark from './LogoMark.vue'
 import { getApiError } from '../utils/api'
+import { theme, toggleTheme } from '../composables/useTheme'
+
+function safeRedirect(raw: unknown): string {
+  if (typeof raw !== 'string') return '/'
+  if (!raw.startsWith('/') || raw.startsWith('//')) return '/'
+  if (raw === '/login' || raw === '/register') return '/'
+  return raw
+}
 
 export default defineComponent({
   name: 'Login',
   components: { UserOutlined, LockOutlined, LogoMark },
+  setup() {
+    return { theme, toggleTheme }
+  },
   data() {
     return {
       username: '',
@@ -72,7 +118,7 @@ export default defineComponent({
   },
   methods: {
     async submit() {
-      if (!this.username || !this.password) {
+      if (!this.username.trim() || !this.password) {
         this.error = '请输入用户名和密码'
         return
       }
@@ -80,8 +126,7 @@ export default defineComponent({
       this.error = ''
       try {
         await login(this.username.trim(), this.password)
-        const redirect = typeof this.$route.query.redirect === 'string' ? this.$route.query.redirect : '/'
-        this.$router.replace(redirect)
+        this.$router.replace(safeRedirect(this.$route.query.redirect))
       } catch (e) {
         this.error = getApiError(e, '登录失败')
       } finally {
@@ -92,60 +137,83 @@ export default defineComponent({
 })
 </script>
 <style lang="scss" scoped>
-.login-page {
+.auth-page {
   min-height: 100vh;
   display: flex;
   justify-content: center;
   align-items: center;
-  padding: 16px;
+  padding: 20px;
   box-sizing: border-box;
+  position: relative;
+}
+
+.theme-corner-btn {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+
+  &:hover {
+    color: var(--text-1);
+    background: var(--hover);
+  }
 }
 
 .auth-card {
-  width: 360px;
-  max-width: 92vw;
-  padding: 32px 28px 24px;
+  width: 380px;
+  max-width: 100%;
+  padding: 32px 28px 26px;
   box-sizing: border-box;
-
-  :deep(.ant-input-affix-wrapper) {
-    margin-bottom: 12px;
-  }
 
   .brand {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 12px;
-    margin-bottom: 4px;
-
-    .logo {
-      margin: 0;
-    }
+    gap: 10px;
+    margin-bottom: 6px;
   }
 
   .logo {
-    font-size: 26px;
+    margin: 0;
+    font-size: 24px;
     font-weight: 700;
-    letter-spacing: 3px;
-    text-align: center;
-    margin-top: 0;
-    background: linear-gradient(120deg, var(--accent), var(--accent-hover));
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
+    letter-spacing: 0.08em;
+    color: var(--text-1);
   }
 
   .subtitle {
     text-align: center;
-    color: var(--text-3);
-    margin: 8px 0 24px;
+    color: var(--text-2);
+    margin: 0 0 24px;
     font-size: 13px;
+  }
+
+  .field-group {
+    margin-bottom: 14px;
+  }
+
+  .field-label {
+    display: block;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-2);
+    margin-bottom: 6px;
   }
 
   .error {
     min-height: 20px;
-    color: #ff4d4f;
-    font-size: 12px;
+    color: var(--negative);
+    font-size: 13px;
     margin: 4px 0;
   }
 
@@ -156,10 +224,11 @@ export default defineComponent({
   .hint {
     text-align: center;
     color: var(--text-3);
-    font-size: 12px;
+    font-size: 13px;
 
     .link {
-      color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 500;
     }
   }
 }

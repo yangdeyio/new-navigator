@@ -1,11 +1,12 @@
-import { json } from '../../lib/auth.ts'
+import { json, parsePositiveIntId } from '../../lib/auth.ts'
 
 const MAX_CONTENT_LENGTH = 500
 
 export async function onRequestPut(context: HandlerContext): Promise<Response> {
   const { request, env, data, params } = context
   const userId = data.user.sub
-  const id = Number(params.id)
+  const id = parsePositiveIntId(params.id)
+  if (!id) return json({ error: '日志 ID 无效' }, 400)
 
   let body: Record<string, unknown>
   try {
@@ -46,7 +47,8 @@ export async function onRequestPut(context: HandlerContext): Promise<Response> {
 export async function onRequestDelete(context: HandlerContext): Promise<Response> {
   const { env, data, params } = context
   const userId = data.user.sub
-  const id = Number(params.id)
+  const id = parsePositiveIntId(params.id)
+  if (!id) return json({ error: '日志 ID 无效' }, 400)
 
   const result = await env.DB
     .prepare('DELETE FROM worklogs WHERE id = ? AND user_id = ?')

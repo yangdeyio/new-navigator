@@ -6,6 +6,7 @@ import {
   signJwt,
   verifyJwt,
   parseCookies,
+  parsePositiveIntId,
   getSessionToken,
   sessionCookie,
   clearSessionCookie,
@@ -97,5 +98,29 @@ test('getSessionToken returns null when absent', () => {
 
 test('parseCookies handles simple header', () => {
   const req = fakeRequest('a=1; b=hello%20world')
-  assert.deepEqual(parseCookies(req), { a: '1', b: 'hello world' })
+  assert.deepEqual({ ...parseCookies(req) }, { a: '1', b: 'hello world' })
+})
+
+test('parseCookies does not throw on malformed percent-encoding', () => {
+  const req = fakeRequest('bad=%E0%A4%A; session=valid-jwt; weird=100%')
+  const cookies = parseCookies(req)
+  assert.equal(cookies.session, 'valid-jwt')
+  assert.equal(cookies.bad, '%E0%A4%A')
+  assert.equal(cookies.weird, '100%')
+})
+
+test('JWT carries token_version (tv) claim', async () => {
+  const token = await signJwt({ sub: 42, username: 'blake', tv: 3 }, SECRET)
+  const payload = await verifyJwt(token, SECRET)
+  assert.ok(payload)
+  assert.equal(payload.tv, 3)
+})
+
+test('parsePositiveIntId rejects non-positive or non-numeric strings', () => {
+  assert.equal(parsePositiveIntId('12'), 12)
+  assert.equal(parsePositiveIntId('0'), null)
+  assert.equal(parsePositiveIntId('-5'), null)
+  assert.equal(parsePositiveIntId('12.5'), null)
+  assert.equal(parsePositiveIntId('12abc'), null)
+  assert.equal(parsePositiveIntId(undefined), null)
 })

@@ -1,11 +1,12 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
-import Navigator from '../components/Navigator.vue'
-import Collect from '../components/Collect.vue'
-import Worklog from '../components/Worklog.vue'
-import Message from '../components/Message.vue'
-import Login from '../components/Login.vue'
-import Register from '../components/Register.vue'
 import { initAuth, store } from '../store'
+
+// 路由级懒加载，降低首屏单包体积（P1-5）
+const Navigator = () => import('../components/Navigator.vue')
+const Collect = () => import('../components/Collect.vue')
+const Worklog = () => import('../components/Worklog.vue')
+const Login = () => import('../components/Login.vue')
+const Register = () => import('../components/Register.vue')
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -16,16 +17,14 @@ const router = createRouter({
       component: Navigator
     },
     {
+      name: 'collect',
       path: '/collect',
       component: Collect
     },
     {
+      name: 'worklog',
       path: '/worklog',
       component: Worklog
-    },
-    {
-      path: '/message',
-      component: Message
     },
     {
       name: 'login',
@@ -51,4 +50,5 @@ router.beforeEach(async (to) => {
   await initAuth()
   if (!store.user) return { name: 'login', query: { redirect: to.fullPath } }
 })
+
 export default router

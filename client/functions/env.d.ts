@@ -7,10 +7,11 @@ interface Env {
   TURNSTILE_SECRET_KEY?: string
 }
 
-// JWT payload（lib/auth.ts 的 signJwt 只写入 sub/username，exp/iat 由签名时附加）
+// JWT payload（lib/auth.ts 的 signJwt 写入 sub/username/tv，exp/iat 由签名时附加）
 interface SessionPayload {
   sub: number | string
   username?: string
+  tv?: number
   iat: number
   exp: number
 }

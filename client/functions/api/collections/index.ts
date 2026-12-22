@@ -7,7 +7,7 @@ const MAX_NOTE_LENGTH = 500
 export async function onRequestGet(context: HandlerContext): Promise<Response> {
   const userId = context.data.user.sub
   const { results } = await context.env.DB.prepare(
-    'SELECT id, href, title, note, is_read, created_at FROM collections WHERE user_id = ? ORDER BY is_read ASC, id DESC'
+    'SELECT id, href, title, note, is_read, created_at FROM collections WHERE user_id = ? ORDER BY is_read ASC, id DESC LIMIT 500'
   )
     .bind(userId)
     .all()

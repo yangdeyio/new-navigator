@@ -5,7 +5,7 @@ const MAX_CONTENT_LENGTH = 500
 export async function onRequestGet(context: HandlerContext): Promise<Response> {
   const userId = context.data.user.sub
   const { results } = await context.env.DB.prepare(
-    'SELECT id, content, is_done, created_at FROM worklogs WHERE user_id = ? ORDER BY is_done ASC, id DESC'
+    'SELECT id, content, is_done, created_at, updated_at FROM worklogs WHERE user_id = ? ORDER BY is_done ASC, id DESC LIMIT 500'
   )
     .bind(userId)
     .all()

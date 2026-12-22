@@ -71,7 +71,7 @@ async function hmac(secret: string, data: string): Promise<Uint8Array> {
 }
 
 export async function signJwt(
-  payload: { sub: number | string; username?: string },
+  payload: { sub: number | string; username?: string; tv?: number },
   secret: string,
   ttlSeconds: number = SESSION_TTL_SECONDS
 ): Promise<string> {
@@ -86,6 +86,7 @@ export async function signJwt(
 export interface JwtPayload {
   sub: number | string
   username?: string
+  tv?: number
   iat: number
   exp: number
 }
@@ -98,6 +99,8 @@ export async function verifyJwt(token: string | null, secret: string): Promise<J
   const expected = b64urlEncode(await hmac(secret, `${header}.${body}`))
   if (!timingSafeEqual(sig, expected)) return null
   try {
+    const parsedHeader = JSON.parse(new TextDecoder().decode(b64urlDecode(header))) as { alg?: string }
+    if (parsedHeader.alg !== 'HS256') return null
     const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(body))) as JwtPayload
     if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) return null
     return payload
@@ -106,13 +109,45 @@ export async function verifyJwt(token: string | null, secret: string): Promise<J
   }
 }
 
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 export function parseCookies(request: Request): Record<string, string> {
   const header = request.headers.get('Cookie') || ''
-  return Object.fromEntries(
-    header.split(';').map((pair) => pair.trim().split('=').map(decodeURIComponent))
-      .filter((parts) => parts.length >= 1)
-      .map((parts) => [parts[0], parts.slice(1).join('=')])
-  )
+  if (!header) return {}
+  const result: Record<string, string> = Object.create(null)
+  for (const rawPair of header.split(';')) {
+    const trimmed = rawPair.trim()
+    if (!trimmed) continue
+    const eqIdx = trimmed.indexOf('=')
+    if (eqIdx === -1) {
+      result[safeDecode(trimmed)] = ''
+    } else {
+      const key = safeDecode(trimmed.slice(0, eqIdx).trim())
+      const val = safeDecode(trimmed.slice(eqIdx + 1).trim())
+      if (key) result[key] = val
+    }
+  }
+  return result
+}
+
+export function parsePositiveIntId(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null
+  const n = Number(raw)
+  return Number.isSafeInteger(n) && n > 0 ? n : null
+}
+
+export function getClientIp(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP')?.trim()
+  if (cfIp) return cfIp
+  const xff = request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim()
+  if (xff) return xff
+  return 'unknown'
 }
 
 export function sessionCookie(token: string): string {

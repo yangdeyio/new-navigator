@@ -20,10 +20,14 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
 
   const rows = []
   for (const item of items) {
+    if (!item || typeof item !== 'object') {
+      return json({ error: '导入项格式无效' }, 400)
+    }
+    const raw = item as Record<string, unknown>
     const bookmark = {
-      category: String((item as Record<string, unknown>).category || '').trim(),
-      href: String((item as Record<string, unknown>).href || '').trim(),
-      value: String((item as Record<string, unknown>).value || '').trim()
+      category: String(raw.category || '').trim(),
+      href: String(raw.href || '').trim(),
+      value: String(raw.value || '').trim()
     }
     const error = validateBookmark(bookmark)
     if (error) return json({ error: `「${bookmark.value || bookmark.href || '未知项'}」${error}` }, 400)
@@ -36,9 +40,10 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   )
     .bind(userId)
     .all<{ category: string; max_sort: number }>()
-  const counters: Record<string, number> = Object.fromEntries(
-    results.map((row) => [row.category, row.max_sort])
-  )
+  const counters: Record<string, number> = Object.create(null)
+  for (const row of results) {
+    counters[row.category] = row.max_sort
+  }
 
   const stmt = env.DB.prepare(
     'INSERT INTO bookmarks (user_id, category, href, value, sort) VALUES (?, ?, ?, ?, ?)'

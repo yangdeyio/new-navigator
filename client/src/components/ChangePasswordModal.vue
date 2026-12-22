@@ -6,23 +6,35 @@
     ok-text="确认修改"
     cancel-text="取消"
     @ok="onOk"
-    @cancel="$emit('close')"
+    @cancel="onCancel"
   >
     <div class="field">
-      <label>当前密码</label>
-      <a-input-password v-model:value="currentPassword" autocomplete="current-password" />
-    </div>
-    <div class="field">
-      <label>新密码</label>
+      <label for="pw-current">当前密码</label>
       <a-input-password
-        v-model:value="newPassword"
-        placeholder="至少 8 位"
-        autocomplete="new-password"
+        id="pw-current"
+        v-model:value="currentPassword"
+        autocomplete="current-password"
+        @press-enter="onOk"
       />
     </div>
     <div class="field">
-      <label>确认新密码</label>
-      <a-input-password v-model:value="confirmPassword" autocomplete="new-password" />
+      <label for="pw-new">新密码</label>
+      <a-input-password
+        id="pw-new"
+        v-model:value="newPassword"
+        placeholder="至少 8 位"
+        autocomplete="new-password"
+        @press-enter="onOk"
+      />
+    </div>
+    <div class="field">
+      <label for="pw-confirm">确认新密码</label>
+      <a-input-password
+        id="pw-confirm"
+        v-model:value="confirmPassword"
+        autocomplete="new-password"
+        @press-enter="onOk"
+      />
     </div>
   </a-modal>
 </template>
@@ -54,6 +66,10 @@ export default defineComponent({
       this.confirmPassword = ''
       this.saving = false
     },
+    onCancel() {
+      this.reset()
+      this.$emit('close')
+    },
     async onOk() {
       if (!this.currentPassword || !this.newPassword) {
         message.warning('密码不能为空')
@@ -70,7 +86,7 @@ export default defineComponent({
       this.saving = true
       try {
         await changePassword(this.currentPassword, this.newPassword)
-        message.success('密码已修改')
+        message.success('密码已修改，其他设备需重新登录')
         this.reset()
         this.$emit('close')
       } catch (e) {

@@ -1,5 +1,11 @@
-import { hashPassword, signJwt, sessionCookie, json } from '../../lib/auth.ts'
-import { checkAttempt, recordFailure, resetAttempts, REGISTER_RATE_LIMIT } from '../../lib/rateLimit.ts'
+import { hashPassword, signJwt, sessionCookie, getClientIp, json } from '../../lib/auth.ts'
+import {
+  checkAttempt,
+  recordFailure,
+  resetAttempts,
+  REGISTER_RATE_LIMIT,
+  REGISTER_IP_RATE_LIMIT
+} from '../../lib/rateLimit.ts'
 
 const USERNAME_RE = /^[a-zA-Z0-9_-]{2,24}$/
 
@@ -28,16 +34,26 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   const username = String(body.username || '').trim()
   const password = String(body.password || '')
 
-  // 限流放在 Turnstile 之后、哈希之前：超限时不再跑昂贵的 PBKDF2
-  const key = `register:${username}`
-  const rate = await checkAttempt(env.DB, key, REGISTER_RATE_LIMIT)
-  if (!rate.allowed) {
-    return json({ error: '尝试次数过多，请稍后再试' }, 429, { 'Retry-After': String(rate.retryAfterSeconds) })
+  // 限流放在 PBKDF2 之前：IP+用户名 与 单 IP 双重防护
+  const ip = getClientIp(request)
+  const userKey = `register:${ip}:${username}`
+  const ipKey = `register-ip:${ip}`
+
+  const [userRate, ipRate] = await Promise.all([
+    checkAttempt(env.DB, userKey, REGISTER_RATE_LIMIT),
+    checkAttempt(env.DB, ipKey, REGISTER_IP_RATE_LIMIT)
+  ])
+  if (!userRate.allowed || !ipRate.allowed) {
+    const retryAfter = Math.max(userRate.retryAfterSeconds, ipRate.retryAfterSeconds)
+    return json({ error: '尝试次数过多，请稍后再试' }, 429, { 'Retry-After': String(retryAfter) })
   }
 
   if (env.TURNSTILE_SECRET_KEY) {
     const ok = await verifyTurnstile(env.TURNSTILE_SECRET_KEY, body.turnstileToken)
-    if (!ok) return json({ error: '人机验证失败' }, 403)
+    if (!ok) {
+      await recordFailure(env.DB, ipKey, REGISTER_IP_RATE_LIMIT)
+      return json({ error: '人机验证失败' }, 403)
+    }
   }
 
   if (!USERNAME_RE.test(username)) {
@@ -51,15 +67,22 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
       .prepare('INSERT INTO users (username, password_hash, salt) VALUES (?, ?, ?) RETURNING id')
       .bind(username, hash, salt)
       .first<{ id: number }>()
-    await resetAttempts(env.DB, key)
-    const token = await signJwt({ sub: result!.id, username }, env.JWT_SECRET)
+    await resetAttempts(env.DB, userKey)
+    const token = await signJwt({ sub: result!.id, username, tv: 1 }, env.JWT_SECRET)
     return json(
       { user: { id: result!.id, username } },
       200,
       { 'Set-Cookie': sessionCookie(token) }
     )
-  } catch {
-    await recordFailure(env.DB, key, REGISTER_RATE_LIMIT)
-    return json({ error: '用户名已被占用' }, 409)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : ''
+    if (/UNIQUE|constraint/i.test(msg)) {
+      await Promise.all([
+        recordFailure(env.DB, userKey, REGISTER_RATE_LIMIT),
+        recordFailure(env.DB, ipKey, REGISTER_IP_RATE_LIMIT)
+      ])
+      return json({ error: '用户名已被占用' }, 409)
+    }
+    return json({ error: '注册服务异常，请稍后再试' }, 500)
   }
 }

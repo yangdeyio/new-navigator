@@ -48,3 +48,37 @@ export function looksLikeBookmarksHtml(text: string): boolean {
   const head = text.slice(0, 512).toLowerCase()
   return head.includes('<!doctype netscape-bookmark') || head.includes('<dt>') || head.includes('<h1>')
 }
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+// 导出标准 Netscape 书签 HTML，可直接导入 Chrome / Edge / Firefox
+export function exportBookmarksHtml(
+  groups: Record<BookmarkCategory, { href: string; value: string }[]>,
+  labelOf: (cat: BookmarkCategory) => string = (c) => c
+): string {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const lines = [
+    '<!DOCTYPE NETSCAPE-Bookmark-file-1>',
+    '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">',
+    '<TITLE>一览书签导出</TITLE>',
+    '<H1>一览书签</H1>',
+    '<DL><p>'
+  ]
+  for (const [cat, items] of Object.entries(groups)) {
+    if (!items || items.length === 0) continue
+    lines.push(`  <DT><H3 ADD_DATE="${nowSec}">${escapeHtml(labelOf(cat))}</H3>`)
+    lines.push('  <DL><p>')
+    for (const item of items) {
+      lines.push(`    <DT><A HREF="${escapeHtml(item.href)}" ADD_DATE="${nowSec}">${escapeHtml(item.value)}</A>`)
+    }
+    lines.push('  </DL><p>')
+  }
+  lines.push('</DL><p>')
+  return lines.join('\n') + '\n'
+}

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
-import { parseBookmarksHtml, looksLikeBookmarksHtml } from '../src/utils/bookmarkHtml.ts'
+import { parseBookmarksHtml, looksLikeBookmarksHtml, exportBookmarksHtml } from '../src/utils/bookmarkHtml.ts'
 
 globalThis.DOMParser = class {
   parseFromString(html: string): Document {
@@ -76,4 +76,25 @@ test('parseBookmarksHtml returns empty array for HTML without bookmarks', () => 
 test('looksLikeBookmarksHtml distinguishes bookmark HTML from JSON', () => {
   assert.equal(looksLikeBookmarksHtml(CHROME_EXPORT), true)
   assert.equal(looksLikeBookmarksHtml('{"bookmarks":[]}'), false)
+})
+
+test('exportBookmarksHtml escapes HTML entities and round-trips through parseBookmarksHtml', () => {
+  const html = exportBookmarksHtml(
+    {
+      document: [
+        { href: 'https://cn.vuejs.org/?a=1&b=2', value: 'Vue <3> & "Docs"' }
+      ],
+      blog: [
+        { href: 'https://github.com/Youngto25', value: 'GitHub' }
+      ]
+    },
+    (k) => (k === 'document' ? '技术文档' : k)
+  )
+  assert.equal(looksLikeBookmarksHtml(html), true)
+  assert.ok(!html.includes('Vue <3>'))
+  const parsed = parseBookmarksHtml(html)
+  assert.deepEqual(parsed, [
+    { category: '技术文档', href: 'https://cn.vuejs.org/?a=1&b=2', value: 'Vue <3> & "Docs"' },
+    { category: 'blog', href: 'https://github.com/Youngto25', value: 'GitHub' }
+  ])
 })

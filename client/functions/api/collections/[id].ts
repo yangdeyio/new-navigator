@@ -1,4 +1,4 @@
-import { json } from '../../lib/auth.ts'
+import { json, parsePositiveIntId } from '../../lib/auth.ts'
 import { isValidHref } from '../../lib/bookmarks.ts'
 
 const MAX_TITLE_LENGTH = 120
@@ -7,7 +7,8 @@ const MAX_NOTE_LENGTH = 500
 export async function onRequestPut(context: HandlerContext): Promise<Response> {
   const { request, env, data, params } = context
   const userId = data.user.sub
-  const id = Number(params.id)
+  const id = parsePositiveIntId(params.id)
+  if (!id) return json({ error: '收藏项 ID 无效' }, 400)
 
   let body: Record<string, unknown>
   try {
@@ -61,7 +62,8 @@ export async function onRequestPut(context: HandlerContext): Promise<Response> {
 export async function onRequestDelete(context: HandlerContext): Promise<Response> {
   const { env, data, params } = context
   const userId = data.user.sub
-  const id = Number(params.id)
+  const id = parsePositiveIntId(params.id)
+  if (!id) return json({ error: '收藏项 ID 无效' }, 400)
 
   const result = await env.DB
     .prepare('DELETE FROM collections WHERE id = ? AND user_id = ?')

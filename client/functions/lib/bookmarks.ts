@@ -1,8 +1,15 @@
 const MAX_CATEGORY_LENGTH = 64
 const MAX_VALUE_LENGTH = 120
+const MAX_HREF_LENGTH = 2048
 
 export function isValidHref(href: string): boolean {
-  return /^https?:\/\/.+/.test(href) && href.length <= 2048
+  if (!href || href.length > MAX_HREF_LENGTH || /\s/.test(href)) return false
+  try {
+    const parsed = new URL(href)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
 }
 
 interface BookmarkLike {
@@ -19,4 +26,4 @@ export function validateBookmark({ category, href, value }: BookmarkLike): strin
   return null
 }
 
-export { MAX_CATEGORY_LENGTH, MAX_VALUE_LENGTH }
+export { MAX_CATEGORY_LENGTH, MAX_VALUE_LENGTH, MAX_HREF_LENGTH }
