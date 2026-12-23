@@ -1,120 +1,283 @@
 <template>
-  <div id="wrapper">
-    <div class="change">
-      <span @click="doBing" :class="{'active': isBing}">Bing</span>
-      <span @click="doGoogle" :class="{'active': isGoogle}">Google</span>
-    </div>
-    <div class="search-wrapper">
-      <input type="text" v-model="value" @keypress.enter="search"/>
-      <div class="search-button" @click="search">
-        <a-icon type="search" style="fontSize: 24px;" class="search-icon"/>
-      </div>
-    </div>
+  <div class="omnibar">
+    <button
+      type="button"
+      class="omnibar-mode"
+      :class="{ web: currentMode.web }"
+      title="点击切换站内筛选或外部搜索引擎"
+      @click="cycleMode"
+    >
+      {{ currentMode.label }}
+    </button>
+    <input
+      ref="inputRef"
+      :value="modelValue"
+      type="text"
+      :placeholder="currentMode.placeholder"
+      :aria-label="currentMode.label"
+      @input="onInput"
+      @keydown.enter="onEnter"
+    />
+    <button
+      v-if="modelValue"
+      type="button"
+      class="clear-btn"
+      aria-label="清空搜索"
+      @click="$emit('update:modelValue', '')"
+    >
+      ×
+    </button>
+    <button
+      v-if="currentMode.web"
+      type="button"
+      class="go-btn"
+      aria-label="执行搜索"
+      @click="runSearch"
+    >
+      <SearchOutlined />
+    </button>
+    <button
+      v-else
+      type="button"
+      class="kbd-btn"
+      title="打开全局命令面板 (⌘K / Ctrl+K)"
+      @click="$emit('open-cmd')"
+    >
+      ⌘K
+    </button>
   </div>
 </template>
-<script>
-export default {
-  data(){
+
+<script lang="ts">
+import { defineComponent } from 'vue'
+import { SearchOutlined } from '@ant-design/icons-vue'
+import { prefs, type SearchModeKey } from '../composables/usePrefs'
+import { resolveSearchUrl } from '../utils/uiHelpers'
+
+interface ModeDef {
+  key: SearchModeKey
+  label: string
+  placeholder: string
+  web: boolean
+}
+
+const MODES: ModeDef[] = [
+  {
+    key: 'local',
+    label: '站内书签',
+    placeholder: '搜索书签，或输入网址…',
+    web: false
+  },
+  {
+    key: 'bing',
+    label: 'Bing',
+    placeholder: '使用 Bing 搜索全网…',
+    web: true
+  },
+  {
+    key: 'baidu',
+    label: '百度',
+    placeholder: '使用百度搜索全网…',
+    web: true
+  },
+  {
+    key: 'google',
+    label: 'Google',
+    placeholder: '使用 Google 搜索全网…',
+    web: true
+  },
+  {
+    key: 'github',
+    label: 'GitHub',
+    placeholder: '搜索 GitHub 仓库…',
+    web: true
+  }
+]
+
+export default defineComponent({
+  name: 'Search',
+  components: { SearchOutlined },
+  props: {
+    modelValue: { type: String, default: '' },
+    hasLocalMatches: { type: Boolean, default: false }
+  },
+  emits: ['update:modelValue', 'mode-change', 'open-cmd'],
+  data() {
+    const initialIdx = Math.max(
+      0,
+      MODES.findIndex((m) => m.key === prefs.defaultSearchMode)
+    )
     return {
-      value: '',
-      isBing: false,
-      isGoogle: false
+      modeIdx: initialIdx
     }
   },
-  mounted(){
-    this.doBing()
+  computed: {
+    currentMode(): ModeDef {
+      return MODES[this.modeIdx] || MODES[0]
+    }
+  },
+  watch: {
+    'currentMode.key': {
+      immediate: true,
+      handler(key: SearchModeKey) {
+        this.$emit('mode-change', key)
+      }
+    }
+  },
+  mounted() {
+    window.addEventListener('keydown', this.onSlashFocus)
+  },
+  beforeUnmount() {
+    window.removeEventListener('keydown', this.onSlashFocus)
   },
   methods: {
-    search(){
-      if(this.isGoogle){
-        window.open(`https://www.google.com/search?q=${this.value}`)
-      }else{
-        window.open(`https://cn.bing.com/search?q=${this.value}`)
+    onSlashFocus(e: KeyboardEvent) {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
+      const tag = (document.activeElement as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      e.preventDefault()
+      ;(this.$refs.inputRef as HTMLInputElement | undefined)?.focus()
+    },
+    cycleMode() {
+      this.modeIdx = (this.modeIdx + 1) % MODES.length
+    },
+    onInput(e: Event) {
+      this.$emit('update:modelValue', (e.target as HTMLInputElement).value)
+    },
+    onEnter(e: KeyboardEvent) {
+      // 防止中文拼音输入法选词回车时误提交
+      if (e.isComposing) return
+      this.runSearch()
+    },
+    runSearch() {
+      const target = resolveSearchUrl(this.modelValue, this.currentMode.key, this.hasLocalMatches)
+      if (target) {
+        window.open(target, '_blank', 'noopener,noreferrer')
       }
-    },
-    doBing(){
-      this.isBing = true
-      this.isGoogle = false
-    },
-    doGoogle(){
-      this.isBing = false
-      this.isGoogle = true
     }
   }
-};
+})
 </script>
+
 <style lang="scss" scoped>
-#wrapper{
+.omnibar {
+  flex: 1;
+  min-width: 0;
+  max-width: 620px;
+  height: 38px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-ctrl);
   display: flex;
-  flex-direction: column;
-  .change{
-    align-self: flex-start;
-    text-align: center;
-    margin-bottom: -1px;
-    span{
-      display: inline-block;
-      width: 80px;
-      height: 42px;
-      font-size: 18px;
-      line-height: 42px;
-      background: #cccccc;
-      position: relative;
-      color: #1F1F1F;
-      cursor: pointer;
-      opacity: 0.8;
-      border-top-left-radius: 8px;
-      &:first-child{
-        margin-right: 8px;
-      }
-      &::after{
-        content: '';
-        display: block;
-        border-width: 21px;
-        border-style: solid;
-        border-color: transparent transparent #cccccc #cccccc;
-        position: absolute;
-        top: 0;
-        right: 0;
-        transform: translateX(100%);
-        z-index: 10;
-      }
-      &.active{
-        background: #efefef;
-        z-index: 10;
-        opacity: 1;
-        color: #4285F4;
-        &::after{
-          border-color: transparent transparent #efefef #efefef;
-        }
-      }
+  align-items: center;
+  padding: 0 8px 0 8px;
+  gap: 8px;
+  transition: border-color 0.14s, background 0.14s;
+
+  &:focus-within {
+    border-color: var(--accent);
+    background: var(--surface);
+  }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-1);
+    font-size: 14px;
+    font-family: inherit;
+
+    &::placeholder {
+      color: var(--text-3);
     }
   }
-  .search-wrapper{
-    //border: 1px solid #cccccc;
-    display: flex;
-    align-items: center;
-    padding: 4px 8px;
-    background: #efefef;
-    border-radius: 0 8px 8px 8px;
-    width: 640px;
-    &.active{
-      //border: 1px solid #232323;
-    }
-    input{
-      height: 42px;
-      width: 600px;
-      padding: 8px;
-      font-size: 14px;
-      background: #efefef;
-    }
-    .search-button{
-      cursor: pointer;
-      .search-icon{
-        &:hover{
-          transform: scale(1.2);
-        }
-      }
-    }
+}
+
+.omnibar-mode {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+
+  &.web {
+    color: var(--accent-ink);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+}
+
+.clear-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:hover {
+    color: var(--text-1);
+    background: var(--hover);
+  }
+}
+
+.go-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: var(--primary);
+  color: var(--primary-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.kbd-btn {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+
+  &:hover {
+    color: var(--text-1);
+    border-color: var(--control);
+  }
+}
+
+@media (max-width: 768px) {
+  .omnibar {
+    height: 40px;
+  }
+
+  .omnibar-mode {
+    height: 30px;
+    padding: 0 9px;
+  }
+
+  .kbd-btn {
+    display: none;
   }
 }
 </style>

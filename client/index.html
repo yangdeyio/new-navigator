@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="viewport" content="width=device-width,initial-scale=1.0">
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=4">
+    <link rel="icon" href="./favicon.ico?v=4">
+    <title>一览</title>
+    <script>
+      // 首屏渲染前确定主题与壁纸状态，避免闪烁（与 composables/useTheme.ts 保持一致）
+      ;(function () {
+        var t
+        try {
+          t = localStorage.getItem('navigator-theme')
+          if (t !== 'light' && t !== 'dark') {
+            t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+          }
+        } catch (e) {
+          t = 'light'
+        }
+        document.documentElement.setAttribute('data-theme', t)
+      })()
+    </script>
+  </head>
+  <body>
+    <noscript>
+      <strong>一览在未启用 JavaScript 时无法正常工作。请启用 JavaScript 后再试。</strong>
+    </noscript>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
