@@ -22,9 +22,11 @@ interface StoreState {
   worklogs: Worklog[]
   loadingWorklogs: boolean
   worklogsLoaded: boolean
+  worklogsError: boolean
   collections: Collection[]
   loadingCollections: boolean
   collectionsLoaded: boolean
+  collectionsError: boolean
 }
 
 export const store = reactive<StoreState>({
@@ -37,9 +39,11 @@ export const store = reactive<StoreState>({
   worklogs: [],
   loadingWorklogs: false,
   worklogsLoaded: false,
+  worklogsError: false,
   collections: [],
   loadingCollections: false,
-  collectionsLoaded: false
+  collectionsLoaded: false,
+  collectionsError: false
 })
 
 // 从 hash 路由（形如 #/collect?x=1）中解析出当前路径，供 401 跳转时携带 redirect
@@ -63,9 +67,12 @@ axios.interceptors.response.use(
   }
 )
 
-// 登录/初始化时书签加载失败不应否定登录态，错误由页面通过 bookmarksError 展示
-async function safeLoadInitialData(): Promise<void> {
-  await Promise.allSettled([loadBookmarks(), loadWorklogs(), loadCollections()])
+// 鉴权完成后非阻塞并发拉取业务数据，先放行路由渲染壳体与静态骨架屏（UI-05）
+function kickOffInitialData(): void {
+  store.loadingBookmarks = true
+  store.loadingWorklogs = true
+  store.loadingCollections = true
+  void Promise.allSettled([loadBookmarks(), loadWorklogs(), loadCollections()])
 }
 
 // 并发调用 initAuth 时复用同一请求，避免重复打 /api/auth/me
@@ -83,7 +90,7 @@ export async function initAuth(): Promise<User | null> {
     } finally {
       store.ready = true
     }
-    if (store.user) await safeLoadInitialData()
+    if (store.user) kickOffInitialData()
     return store.user
   })().finally(() => {
     initPromise = null
@@ -110,7 +117,7 @@ export async function login(username: string, password: string): Promise<User | 
   const { data } = await axios.post<{ user: User }>('/api/auth/login', { username, password })
   store.user = data.user
   store.ready = true
-  await safeLoadInitialData()
+  kickOffInitialData()
   return store.user
 }
 
@@ -118,7 +125,7 @@ export async function register(username: string, password: string): Promise<User
   const { data } = await axios.post<{ user: User }>('/api/auth/register', { username, password })
   store.user = data.user
   store.ready = true
-  await safeLoadInitialData()
+  kickOffInitialData()
   return store.user
 }
 
@@ -134,8 +141,10 @@ export async function logout(): Promise<void> {
     store.bookmarks = {}
     store.worklogs = []
     store.worklogsLoaded = false
+    store.worklogsError = false
     store.collections = []
     store.collectionsLoaded = false
+    store.collectionsError = false
     store.bookmarksError = false
   }
 }
@@ -263,10 +272,14 @@ export async function fetchPageMeta(url: string): Promise<PageMeta> {
 
 export async function loadWorklogs(): Promise<void> {
   store.loadingWorklogs = true
+  store.worklogsError = false
   try {
     const { data } = await axios.get<{ worklogs: Worklog[] }>('/api/worklogs')
     store.worklogs = data.worklogs
     store.worklogsLoaded = true
+  } catch (e) {
+    store.worklogsError = true
+    throw e
   } finally {
     store.loadingWorklogs = false
   }
@@ -301,10 +314,14 @@ export async function removeWorklog(id: number): Promise<void> {
 
 export async function loadCollections(): Promise<void> {
   store.loadingCollections = true
+  store.collectionsError = false
   try {
     const { data } = await axios.get<{ collections: Collection[] }>('/api/collections')
     store.collections = data.collections
     store.collectionsLoaded = true
+  } catch (e) {
+    store.collectionsError = true
+    throw e
   } finally {
     store.loadingCollections = false
   }

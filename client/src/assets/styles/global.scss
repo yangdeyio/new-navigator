@@ -12,10 +12,10 @@
   --rule: #eef0ec;
   --control: #cfd4cc;
 
-  // 文字三阶（均满足 WCAG AA 4.5:1+）
+  // 文字三阶（浅色 --text-3 #5c635c 在 --hover #ebeee8 上 5.2:1，满足 WCAG AA）
   --text-1: #161816;
   --text-2: #525752;
-  --text-3: #686e68;
+  --text-3: #5c635c;
 
   // 主行动近黑 + 单一点缀松石青（控制在 <3% 面积）
   --primary: #181a18;
@@ -68,7 +68,7 @@ html[data-theme='dark'] {
 
   --text-1: #f2f4f3;
   --text-2: #a8b0aa;
-  --text-3: #8c948e;
+  --text-3: #9aa39d;
 
   --primary: #f2f4f3;
   --primary-ink: #111312;
@@ -114,6 +114,14 @@ body {
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
 }
 
 .num {

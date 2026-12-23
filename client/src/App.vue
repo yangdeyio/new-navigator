@@ -153,7 +153,9 @@
                 <span class="brand-name">一览</span>
               </router-link>
               <div class="mobile-actions">
+                <!-- 首页已有 Omnibar，避免上下双搜索入口重叠（UI-11）；内页保留快捷搜索按钮 -->
                 <button
+                  v-if="activePath !== '/'"
                   class="icon-btn"
                   type="button"
                   aria-label="打开快速搜索"
@@ -192,7 +194,7 @@
           </div>
         </div>
 
-        <!-- 移动端导航抽屉 -->
+        <!-- 移动端导航抽屉（补齐用户身份与新建/管理分类能力 UI-11） -->
         <a-drawer v-model:open="navDrawer" placement="left" :width="280">
           <template #title>
             <span class="drawer-title">
@@ -200,6 +202,14 @@
               <span>一览</span>
             </span>
           </template>
+          <div class="drawer-user">
+            <span class="avatar">{{ initial }}</span>
+            <div class="user-meta">
+              <div class="user-name">{{ username }}</div>
+              <div class="user-sub">已登录</div>
+            </div>
+          </div>
+          <div class="drawer-divider" />
           <div class="drawer-nav">
             <router-link
               to="/"
@@ -233,20 +243,61 @@
             </router-link>
           </div>
           <div class="drawer-divider" />
-          <div class="drawer-section-label">书签分类</div>
-          <div class="drawer-nav">
+          <div class="drawer-section-head">
+            <span class="drawer-section-label">书签分类</span>
             <button
+              type="button"
+              class="text-action"
+              @click="navDrawer = false; openNewCategory()"
+            >
+              + 新建
+            </button>
+          </div>
+          <div class="drawer-nav">
+            <div
               v-for="cat in categories"
               :key="cat.key"
-              type="button"
-              class="drawer-link"
+              class="drawer-cat-row"
               :class="{ active: activePath === '/' && store.activeCategory === cat.key }"
-              @click="selectCategory(cat.key); navDrawer = false"
             >
-              <FolderOutlined />
-              <span>{{ cat.label }}</span>
-              <span class="nav-count num">{{ cat.count }}</span>
-            </button>
+              <button
+                type="button"
+                class="drawer-link"
+                :class="{ active: activePath === '/' && store.activeCategory === cat.key }"
+                @click="selectCategory(cat.key); navDrawer = false"
+              >
+                <FolderOutlined />
+                <span class="nav-label">{{ cat.label }}</span>
+                <span class="nav-count num">{{ cat.count }}</span>
+              </button>
+              <a-dropdown trigger="click" placement="bottomRight">
+                <button
+                  type="button"
+                  class="drawer-cat-more"
+                  :aria-label="`管理分类 ${cat.label}`"
+                  @click.stop
+                >
+                  <MoreOutlined />
+                </button>
+                <template #overlay>
+                  <a-menu>
+                    <a-menu-item
+                      key="rename"
+                      @click="navDrawer = false; openRenameCategory(cat.key, cat.label)"
+                    >
+                      重命名分类
+                    </a-menu-item>
+                    <a-menu-item
+                      key="delete"
+                      danger
+                      @click="navDrawer = false; confirmDeleteCategory(cat.key, cat.label, cat.count)"
+                    >
+                      删除分类及书签
+                    </a-menu-item>
+                  </a-menu>
+                </template>
+              </a-dropdown>
+            </div>
           </div>
           <div class="drawer-divider" />
           <button type="button" class="drawer-link" @click="navDrawer = false; settingsVisible = true">
@@ -484,6 +535,7 @@ export default defineComponent({
 <style lang="scss" scoped>
 .app-shell {
   height: 100vh;
+  height: 100dvh;
   display: flex;
   padding: 8px;
   gap: 8px;
@@ -781,13 +833,18 @@ export default defineComponent({
 
 .mobile-header {
   display: none;
-  height: 52px;
-  padding: 0 16px;
+  height: 54px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--rule);
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
   background: var(--surface);
+
+  .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 .mobile-actions {
@@ -825,10 +882,48 @@ export default defineComponent({
   gap: 2px;
 }
 
+.drawer-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+}
+
+.drawer-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 6px;
+}
+
 .drawer-section-label {
   font-size: 12px;
   color: var(--text-3);
-  padding: 0 10px 6px;
+}
+
+.drawer-cat-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.drawer-cat-more {
+  width: 36px;
+  height: 36px;
+  border: none;
+  border-radius: var(--radius-ctrl);
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--hover);
+    color: var(--text-1);
+  }
 }
 
 .drawer-link {
@@ -838,7 +933,7 @@ export default defineComponent({
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 38px;
+  min-height: 42px;
   padding: 0 10px;
   border-radius: var(--radius-ctrl);
   color: var(--text-2);

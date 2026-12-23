@@ -35,16 +35,18 @@
         <router-link class="link" to="/login">返回登录</router-link>
       </div>
 
-      <template v-else>
+      <form v-else novalidate @submit.prevent="submit">
         <div class="field-group">
           <label class="field-label" for="reg-username">用户名</label>
           <a-input
             id="reg-username"
+            ref="usernameRef"
             v-model:value="username"
             size="large"
             autocomplete="username"
+            autocapitalize="off"
+            spellcheck="false"
             placeholder="2-24 位字母、数字、下划线或中划线"
-            @press-enter="submit"
           >
             <template #prefix><UserOutlined /></template>
           </a-input>
@@ -53,11 +55,11 @@
           <label class="field-label" for="reg-password">密码</label>
           <a-input-password
             id="reg-password"
+            ref="passwordRef"
             v-model:value="password"
             size="large"
             autocomplete="new-password"
             placeholder="至少 8 位"
-            @press-enter="submit"
           >
             <template #prefix><LockOutlined /></template>
           </a-input-password>
@@ -66,28 +68,28 @@
           <label class="field-label" for="reg-confirm">确认密码</label>
           <a-input-password
             id="reg-confirm"
+            ref="confirmRef"
             v-model:value="confirmed"
             size="large"
             autocomplete="new-password"
             placeholder="再次输入密码"
-            @press-enter="submit"
           >
             <template #prefix><LockOutlined /></template>
           </a-input-password>
         </div>
         <div class="error" role="alert">{{ error }}</div>
-        <a-button class="submit" type="primary" size="large" block :loading="loading" @click="submit">
+        <a-button class="submit" type="primary" html-type="submit" size="large" block :loading="loading">
           注册
         </a-button>
         <div class="hint">
           <router-link class="link" to="/login">已有账号？去登录</router-link>
         </div>
-      </template>
+      </form>
     </div>
   </div>
 </template>
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import axios from 'axios'
 import { UserOutlined, LockOutlined } from '@ant-design/icons-vue'
 import { store, register } from '../store'
@@ -127,23 +129,28 @@ export default defineComponent({
     }
   },
   methods: {
+    focusRef(name: 'usernameRef' | 'passwordRef' | 'confirmRef') {
+      nextTick(() => {
+        const comp = this.$refs[name] as { focus?: () => void } | undefined
+        comp?.focus?.()
+      })
+    },
     async submit() {
       const username = this.username.trim()
       const password = this.password
-      if (!username || !password || !this.confirmed) {
-        this.error = '请填写完整'
-        return
-      }
-      if (!/^[a-zA-Z0-9_-]{2,24}$/.test(username)) {
+      if (!username || !/^[a-zA-Z0-9_-]{2,24}$/.test(username)) {
         this.error = '用户名需为 2-24 位字母、数字、下划线或中划线'
+        this.focusRef('usernameRef')
         return
       }
       if (password.length < 8) {
         this.error = '密码至少 8 位'
+        this.focusRef('passwordRef')
         return
       }
       if (password !== this.confirmed) {
         this.error = '两次输入的密码不一致'
+        this.focusRef('confirmRef')
         return
       }
       this.loading = true

@@ -1,36 +1,55 @@
 <template>
-  <div v-if="open" class="cmd-backdrop" @click.self="$emit('close')">
-    <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="快速搜索书签与命令">
+  <div v-if="open" class="cmd-backdrop" @click.self="requestClose">
+    <div
+      ref="dialogRef"
+      class="cmd-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label="快速搜索书签与命令"
+      @keydown.tab="onTrapTab"
+    >
       <div class="cmd-input-row">
         <SearchOutlined class="cmd-search-icon" />
         <input
           ref="inputRef"
           v-model="query"
           type="text"
+          role="combobox"
+          aria-label="搜索书签与命令"
+          aria-expanded="true"
+          aria-controls="cmd-listbox"
+          :aria-activedescendant="activeOptionId"
+          autocomplete="off"
           placeholder="搜索全部书签、切换页面或输入网址直达…"
           @keydown="onKeydown"
         />
         <span class="kbd">ESC</span>
       </div>
-      <div class="cmd-results">
-        <template v-if="entries.length > 0">
-          <button
-            v-for="(entry, idx) in entries"
-            :key="entry.key"
-            type="button"
-            class="cmd-item"
-            :class="{ active: idx === selectedIndex }"
-            @mouseenter="selectedIndex = idx"
-            @click="runEntry(entry)"
-          >
-            <Favicon v-if="entry.kind === 'bookmark'" :href="entry.href" :name="entry.title" :size="24" />
-            <span v-else class="cmd-action-icon">{{ entry.badge }}</span>
-            <div class="cmd-item-info">
-              <div class="cmd-item-title">{{ entry.title }}</div>
-              <div class="cmd-item-sub">{{ entry.subtitle }}</div>
-            </div>
-            <span v-if="entry.tag" class="cmd-tag">{{ entry.tag }}</span>
-          </button>
+      <div id="cmd-listbox" ref="listRef" class="cmd-results" role="listbox">
+        <template v-if="flatEntries.length > 0">
+          <template v-for="group in groupedSections" :key="group.title">
+            <div class="cmd-group-title">{{ group.title }}</div>
+            <button
+              v-for="entry in group.items"
+              :id="`cmd-opt-${entry.flatIndex}`"
+              :key="entry.key"
+              type="button"
+              role="option"
+              :aria-selected="entry.flatIndex === selectedIndex"
+              class="cmd-item"
+              :class="{ active: entry.flatIndex === selectedIndex }"
+              @mouseenter="selectedIndex = entry.flatIndex"
+              @click="runEntry(entry)"
+            >
+              <Favicon v-if="entry.kind === 'bookmark'" :href="entry.href" :name="entry.title" :size="24" />
+              <span v-else class="cmd-action-icon">{{ entry.badge }}</span>
+              <div class="cmd-item-info">
+                <div class="cmd-item-title">{{ entry.title }}</div>
+                <div class="cmd-item-sub">{{ entry.subtitle }}</div>
+              </div>
+              <span v-if="entry.tag" class="cmd-tag">{{ entry.tag }}</span>
+            </button>
+          </template>
         </template>
         <div v-else class="cmd-empty">
           没有匹配的书签，按 Enter 可直接通过 Bing 搜索「{{ query.trim() }}」
@@ -52,6 +71,7 @@ import Favicon from './Favicon.vue'
 import { store } from '../store'
 import { categoryLabel, orderedCategories } from '../utils/categories'
 import { toggleTheme } from '../composables/useTheme'
+import { selectPaletteBookmarks } from '../utils/uiHelpers'
 
 interface BookmarkEntry {
   key: string
@@ -60,6 +80,7 @@ interface BookmarkEntry {
   subtitle: string
   href: string
   tag: string
+  flatIndex: number
 }
 
 interface ActionEntry {
@@ -70,6 +91,7 @@ interface ActionEntry {
   subtitle: string
   tag: string
   run: () => void
+  flatIndex: number
 }
 
 type CmdEntry = BookmarkEntry | ActionEntry
@@ -92,36 +114,37 @@ export default defineComponent({
   data() {
     return {
       query: '',
-      selectedIndex: 0
+      selectedIndex: 0,
+      previousFocus: null as HTMLElement | null
     }
   },
   computed: {
-    entries(): CmdEntry[] {
+    groupedSections(): { title: string; items: CmdEntry[] }[] {
       const q = this.query.trim().toLowerCase()
-      const bookmarkHits: BookmarkEntry[] = []
+      const { groupTitle, items: bmMatches } = selectPaletteBookmarks(
+        store.bookmarks,
+        orderedCategories(store.bookmarks),
+        categoryLabel,
+        this.query
+      )
 
-      for (const cat of orderedCategories(store.bookmarks)) {
-        const label = categoryLabel(cat)
-        for (const item of store.bookmarks[cat] || []) {
-          if (
-            !q ||
-            item.value.toLowerCase().includes(q) ||
-            item.href.toLowerCase().includes(q) ||
-            label.toLowerCase().includes(q)
-          ) {
-            bookmarkHits.push({
-              key: `bm-${item.id}`,
-              kind: 'bookmark',
-              title: item.value,
-              subtitle: hostOf(item.href),
-              href: item.href,
-              tag: label
-            })
-          }
-        }
+      let cursor = 0
+      const sections: { title: string; items: CmdEntry[] }[] = []
+
+      if (bmMatches.length > 0) {
+        const bmItems: BookmarkEntry[] = bmMatches.map((m) => ({
+          key: `bm-${m.item.id}`,
+          kind: 'bookmark',
+          title: m.item.value,
+          subtitle: hostOf(m.item.href),
+          href: m.item.href,
+          tag: m.catLabel,
+          flatIndex: cursor++
+        }))
+        sections.push({ title: groupTitle, items: bmItems })
       }
 
-      const allActions: ActionEntry[] = [
+      const rawActions: Omit<ActionEntry, 'flatIndex'>[] = [
         {
           key: 'nav-home',
           kind: 'action',
@@ -168,53 +191,99 @@ export default defineComponent({
           run: () => this.$emit('open-settings')
         }
       ]
-      const actions = allActions.filter(
-        (act) => !q || act.title.toLowerCase().includes(q) || act.subtitle.toLowerCase().includes(q)
-      )
 
-      return [...bookmarkHits.slice(0, 10), ...actions.slice(0, q ? 4 : 3)]
+      const matchedActions: ActionEntry[] = rawActions
+        .filter((act) => !q || act.title.toLowerCase().includes(q) || act.subtitle.toLowerCase().includes(q))
+        .map((act) => ({ ...act, flatIndex: cursor++ }))
+
+      if (matchedActions.length > 0) {
+        sections.push({ title: '快捷命令', items: matchedActions })
+      }
+
+      return sections
+    },
+    flatEntries(): CmdEntry[] {
+      return this.groupedSections.flatMap((s) => s.items)
+    },
+    activeOptionId(): string | undefined {
+      return this.flatEntries.length > 0 ? `cmd-opt-${this.selectedIndex}` : undefined
     }
   },
   watch: {
     open(val: boolean) {
       if (val) {
+        this.previousFocus = document.activeElement as HTMLElement | null
         this.query = ''
         this.selectedIndex = 0
         nextTick(() => {
           ;(this.$refs.inputRef as HTMLInputElement | undefined)?.focus()
         })
+      } else {
+        const prev = this.previousFocus
+        this.previousFocus = null
+        nextTick(() => {
+          prev?.focus?.()
+        })
       }
     },
     query() {
       this.selectedIndex = 0
+    },
+    selectedIndex() {
+      // 键盘上下选择时确保当前激活项始终滚入可视区（UI-08）
+      nextTick(() => {
+        const listEl = this.$refs.listRef as HTMLElement | undefined
+        const activeEl = listEl?.querySelector<HTMLElement>('.cmd-item.active')
+        activeEl?.scrollIntoView({ block: 'nearest' })
+      })
     }
   },
   methods: {
+    requestClose() {
+      this.$emit('close')
+    },
+    onTrapTab(e: KeyboardEvent) {
+      const dialog = this.$refs.dialogRef as HTMLElement | undefined
+      if (!dialog) return
+      const focusables = Array.from(
+        dialog.querySelectorAll<HTMLElement>('input, button:not([disabled]), [tabindex]:not([tabindex="-1"])')
+      )
+      if (focusables.length === 0) return
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault()
+        first.focus()
+      }
+    },
     onKeydown(e: KeyboardEvent) {
       if (e.isComposing) return
       if (e.key === 'Escape') {
         e.preventDefault()
-        this.$emit('close')
+        this.requestClose()
         return
       }
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        if (this.entries.length > 0) {
-          this.selectedIndex = (this.selectedIndex + 1) % this.entries.length
+        if (this.flatEntries.length > 0) {
+          this.selectedIndex = (this.selectedIndex + 1) % this.flatEntries.length
         }
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        if (this.entries.length > 0) {
-          this.selectedIndex = (this.selectedIndex - 1 + this.entries.length) % this.entries.length
+        if (this.flatEntries.length > 0) {
+          this.selectedIndex = (this.selectedIndex - 1 + this.flatEntries.length) % this.flatEntries.length
         }
         return
       }
       if (e.key === 'Enter') {
         e.preventDefault()
-        if (this.entries[this.selectedIndex]) {
-          this.runEntry(this.entries[this.selectedIndex])
+        if (this.flatEntries[this.selectedIndex]) {
+          this.runEntry(this.flatEntries[this.selectedIndex])
           return
         }
         const q = this.query.trim()
@@ -225,7 +294,7 @@ export default defineComponent({
         } else {
           window.open(`https://cn.bing.com/search?q=${encodeURIComponent(q)}`, '_blank', 'noopener,noreferrer')
         }
-        this.$emit('close')
+        this.requestClose()
       }
     },
     runEntry(entry: CmdEntry) {
@@ -236,7 +305,7 @@ export default defineComponent({
       } else {
         entry.run()
       }
-      this.$emit('close')
+      this.requestClose()
     }
   }
 })
@@ -250,7 +319,7 @@ export default defineComponent({
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 12vh;
+  padding-top: 10vh;
   z-index: 1000;
 }
 
@@ -302,9 +371,17 @@ export default defineComponent({
 }
 
 .cmd-results {
-  max-height: 360px;
+  max-height: 380px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
+}
+
+.cmd-group-title {
+  padding: 6px 10px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-3);
 }
 
 .cmd-item {
@@ -364,7 +441,7 @@ export default defineComponent({
 }
 
 .cmd-tag {
-  font-size: 11px;
+  font-size: 12px;
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--raised);

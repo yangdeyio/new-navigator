@@ -4,6 +4,7 @@
     <div class="topbar">
       <Search
         v-model="searchQuery"
+        :has-local-matches="localMatchCount > 0"
         @mode-change="onSearchModeChange"
         @open-cmd="$emit('open-cmd')"
       />
@@ -28,7 +29,7 @@
           </template>
         </a-dropdown>
 
-        <button type="button" class="top-btn primary" @click="onAdd()">
+        <button type="button" class="top-btn primary" aria-label="添加书签" @click="onAdd()">
           <PlusOutlined />
           <span class="btn-text">添加书签</span>
         </button>
@@ -37,19 +38,27 @@
 
     <div class="body-split" :class="{ 'no-rail': !prefs.showBriefingRail }">
       <div class="main-pane">
-        <a-spin :spinning="spinning">
-          <SourceView
-            :search-query="searchQuery"
-            :is-local-search="searchMode === 'local'"
-            @add="onAdd"
-            @edit="onEdit"
-            @import="pickFile"
-          />
-        </a-spin>
-        <div v-if="bookmarksError" class="load-error">
-          <span>书签加载失败</span>
-          <a-button size="small" @click="retryLoad">重试</a-button>
+        <!-- 窄屏（≤1200px）轻量单行简报摘要条（UI-11，替代被隐藏的右侧栏） -->
+        <div v-if="prefs.showBriefingRail" class="compact-briefing" aria-label="今日工作台摘要">
+          <router-link to="/worklog" class="compact-briefing-link">
+            <span class="cb-label">待办日志</span>
+            <strong class="cb-val num">{{ store.worklogsError ? '—' : openWorklogsCount }}</strong>
+          </router-link>
+          <span class="cb-sep" aria-hidden="true" />
+          <router-link to="/collect" class="compact-briefing-link">
+            <span class="cb-label">未读收藏</span>
+            <strong class="cb-val num">{{ store.collectionsError ? '—' : unreadCollectionsCount }}</strong>
+          </router-link>
         </div>
+
+        <SourceView
+          :search-query="searchQuery"
+          :is-local-search="searchMode === 'local'"
+          @add="onAdd"
+          @edit="onEdit"
+          @import="pickFile"
+          @retry="retryLoad"
+        />
       </div>
 
       <BriefingRail v-if="prefs.showBriefingRail" class="desktop-rail" />
@@ -72,14 +81,19 @@
       :confirm-loading="saving"
       :width="440"
       @ok="confirm"
+      @cancel="close"
     >
       <div class="form-field">
         <label for="bm-url">网址</label>
         <div class="url-row">
           <a-input
             id="bm-url"
+            ref="urlInputRef"
             v-model:value="url"
-            placeholder="https://example.com"
+            type="url"
+            inputmode="url"
+            autocomplete="off"
+            placeholder="https://cn.vuejs.org"
             @blur="onUrlBlur"
             @press-enter="confirm"
           />
@@ -88,7 +102,14 @@
       </div>
       <div class="form-field">
         <label for="bm-name">名称</label>
-        <a-input id="bm-name" v-model:value="name" :maxlength="120" placeholder="网站名称" @press-enter="confirm" />
+        <a-input
+          id="bm-name"
+          ref="nameInputRef"
+          v-model:value="name"
+          :maxlength="120"
+          placeholder="网站名称"
+          @press-enter="confirm"
+        />
       </div>
       <div class="form-field">
         <label for="bm-cat">分类</label>
@@ -107,16 +128,19 @@
       </div>
       <div class="form-field pin-row">
         <label>置顶</label>
-        <a-checkbox :checked="pinned" @change="pinned = !pinned">
-          固定在顶部「常用置顶」区（快捷键 1–4 速开）
-        </a-checkbox>
+        <div class="pin-control">
+          <a-checkbox :checked="pinned" @change="pinned = !pinned">
+            固定在顶部「常用置顶」区（快捷键 1–4 速开）
+          </a-checkbox>
+        </div>
       </div>
+      <div v-if="formError" class="form-error" role="alert">{{ formError }}</div>
     </a-modal>
   </div>
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { PlusOutlined, ImportOutlined, ExportOutlined, SwapOutlined } from '@ant-design/icons-vue'
 import { message, Modal } from 'ant-design-vue'
 import Search from './Search.vue'
@@ -151,7 +175,7 @@ export default defineComponent({
   components: { Search, SourceView, BriefingRail, PlusOutlined, ImportOutlined, ExportOutlined, SwapOutlined },
   emits: ['open-cmd', 'open-settings'],
   setup() {
-    return { prefs }
+    return { store, prefs }
   },
   data() {
     return {
@@ -167,15 +191,34 @@ export default defineComponent({
       name: '',
       url: '',
       pinned: false,
-      catSearchText: ''
+      catSearchText: '',
+      formError: ''
     }
   },
   computed: {
-    spinning(): boolean {
-      return store.loadingBookmarks
+    openWorklogsCount(): number {
+      return store.worklogs.filter((w) => !w.is_done).length
     },
-    bookmarksError(): boolean {
-      return store.bookmarksError
+    unreadCollectionsCount(): number {
+      return store.collections.filter((c) => !c.is_read).length
+    },
+    localMatchCount(): number {
+      const q = this.searchQuery.trim().toLowerCase()
+      if (!q) return 0
+      let count = 0
+      for (const cat of orderedCategories(store.bookmarks)) {
+        const label = categoryLabel(cat).toLowerCase()
+        for (const item of store.bookmarks[cat] || []) {
+          if (
+            item.value.toLowerCase().includes(q) ||
+            item.href.toLowerCase().includes(q) ||
+            label.includes(q)
+          ) {
+            count++
+          }
+        }
+      }
+      return count
     },
     selectOptions(): SelectOption[] {
       const seen = new Set<string>()
@@ -226,6 +269,7 @@ export default defineComponent({
       this.url = ''
       this.pinned = false
       this.catSearchText = ''
+      this.formError = ''
       this.visible = true
     },
     onEdit({ category, item }: { category: BookmarkCategory; item: Bookmark }) {
@@ -237,6 +281,7 @@ export default defineComponent({
       this.url = item.href
       this.pinned = !!item.pinned
       this.catSearchText = ''
+      this.formError = ''
       this.visible = true
     },
     close() {
@@ -246,6 +291,13 @@ export default defineComponent({
       this.pinned = false
       this.editingId = null
       this.catSearchText = ''
+      this.formError = ''
+    },
+    focusRef(refName: 'urlInputRef' | 'nameInputRef') {
+      nextTick(() => {
+        const comp = this.$refs[refName] as { focus?: () => void } | undefined
+        comp?.focus?.()
+      })
     },
     onUrlBlur() {
       if (!this.name.trim() && /^https?:\/\/.+\..+/.test(this.url.trim())) {
@@ -255,9 +307,11 @@ export default defineComponent({
     async autoFetchTitle() {
       const raw = this.url.trim()
       if (!/^https?:\/\//i.test(raw)) {
-        message.warning('请先输入以 http:// 或 https:// 开头的网址')
+        this.formError = '请先输入以 http:// 或 https:// 开头的网址'
+        this.focusRef('urlInputRef')
         return
       }
+      this.formError = ''
       this.fetchingMeta = true
       try {
         const meta = await fetchPageMeta(raw)
@@ -276,10 +330,21 @@ export default defineComponent({
       const name = this.name.trim()
       const href = this.url.trim()
       const cat = this.category.trim()
-      if (!name || !href || !cat) {
-        message.warning('名称、网址和分类不能为空')
+      if (!href || !/^https?:\/\/\S+$/i.test(href)) {
+        this.formError = '请输入有效的 http:// 或 https:// 网址'
+        this.focusRef('urlInputRef')
         return
       }
+      if (!name) {
+        this.formError = '请输入网站名称'
+        this.focusRef('nameInputRef')
+        return
+      }
+      if (!cat) {
+        this.formError = '请选择或新建一个分类'
+        return
+      }
+      this.formError = ''
       this.saving = true
       try {
         if (this.mode === 'add') {
@@ -297,7 +362,7 @@ export default defineComponent({
         }
         this.close()
       } catch (e) {
-        message.error(getApiError(e, '操作失败'))
+        this.formError = getApiError(e, '操作失败')
       } finally {
         this.saving = false
       }
@@ -360,7 +425,6 @@ export default defineComponent({
         return
       }
 
-      // 预处理：严格对齐后端校验规则（http(s)、href ≤ 2048、无空格、category ≤ 64、value ≤ 120、去重）
       const existingHrefs = new Set(
         Object.values(store.bookmarks).flatMap((list) => list.map((item) => item.href))
       )
@@ -463,6 +527,7 @@ export default defineComponent({
   font-family: inherit;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
@@ -497,14 +562,39 @@ export default defineComponent({
   box-sizing: border-box;
 }
 
-.load-error {
-  display: flex;
+.compact-briefing {
+  display: none;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  color: var(--negative);
-  font-size: 14px;
-  padding: 12px 0;
+  gap: 14px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-ctrl);
+}
+
+.compact-briefing-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+  color: var(--text-2);
+  font-size: 13px;
+
+  &:hover {
+    color: var(--text-1);
+  }
+}
+
+.cb-val {
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.cb-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
 }
 
 .form-field {
@@ -513,7 +603,8 @@ export default defineComponent({
   margin: 14px 0;
   gap: 10px;
 
-  label {
+  // 严格用直接子代选择器，避免误命中 a-checkbox 内部的 label.ant-checkbox-wrapper（UI-01）
+  > label {
     width: 48px;
     flex-shrink: 0;
     color: var(--text-2);
@@ -551,11 +642,31 @@ export default defineComponent({
 
 .pin-row {
   margin-top: 16px;
+  align-items: flex-start;
+
+  > label {
+    padding-top: 2px;
+  }
+}
+
+.pin-control {
+  flex: 1;
+  min-width: 0;
+}
+
+.form-error {
+  margin: 8px 0 0 58px;
+  color: var(--negative);
+  font-size: 13px;
 }
 
 @media (max-width: 1200px) {
   .desktop-rail {
     display: none;
+  }
+
+  .compact-briefing {
+    display: flex;
   }
 }
 
@@ -569,12 +680,14 @@ export default defineComponent({
     }
 
     .top-btn {
+      min-width: 40px;
+      height: 40px;
       padding: 0 10px;
     }
   }
 
   .main-pane {
-    padding: 16px 16px 28px;
+    padding: 16px 16px calc(28px + env(safe-area-inset-bottom, 0px));
   }
 }
 </style>

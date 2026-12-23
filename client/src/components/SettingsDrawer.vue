@@ -1,5 +1,5 @@
 <template>
-  <a-drawer :open="open" title="偏好设置" placement="right" :width="340" @close="$emit('close')">
+  <a-drawer :open="open" title="偏好设置" placement="right" :width="drawerWidth" @close="$emit('close')">
     <div class="settings-list">
       <section class="setting-block">
         <div class="setting-label">界面主题</div>
@@ -46,8 +46,9 @@
       </section>
 
       <section class="setting-block">
-        <div class="setting-label">默认搜索模式</div>
+        <label class="setting-label" for="pref-default-search">默认搜索模式</label>
         <a-select
+          id="pref-default-search"
           v-model:value="prefs.defaultSearchMode"
           style="width: 100%"
           :options="searchModeOptions"
@@ -56,10 +57,11 @@
 
       <section class="setting-block setting-row">
         <div>
-          <div class="setting-label">宽屏「今日一览」侧栏</div>
-          <div class="setting-desc">在首页右侧展示待办日志与未读收藏</div>
+          <div class="setting-label">首页「今日一览」简报</div>
+          <div class="setting-desc">宽屏（≥1200px）显示在右侧栏，窄屏折叠为顶部摘要条</div>
         </div>
         <a-checkbox
+          aria-label="显示首页今日一览简报"
           :checked="prefs.showBriefingRail"
           @change="prefs.showBriefingRail = !prefs.showBriefingRail"
         />
@@ -97,6 +99,10 @@
         <a-input
           v-if="prefs.wallpaperMode === 'custom'"
           v-model:value="prefs.customWallpaperUrl"
+          type="url"
+          inputmode="url"
+          autocomplete="off"
+          aria-label="自定义壁纸图片链接"
           placeholder="输入 https:// 图片链接"
           style="margin-top: 10px"
         />
@@ -106,7 +112,7 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { defineComponent, ref, onMounted, onBeforeUnmount } from 'vue'
 import { theme, setTheme } from '../composables/useTheme'
 import { prefs, type SearchModeKey } from '../composables/usePrefs'
 
@@ -125,7 +131,15 @@ export default defineComponent({
   },
   emits: ['close'],
   setup() {
-    return { theme, setTheme, prefs, searchModeOptions: SEARCH_MODE_OPTIONS }
+    const computeWidth = () =>
+      typeof window !== 'undefined' ? Math.min(340, Math.round(window.innerWidth * 0.86)) : 340
+    const drawerWidth = ref(computeWidth())
+    const onResize = () => {
+      drawerWidth.value = computeWidth()
+    }
+    onMounted(() => window.addEventListener('resize', onResize))
+    onBeforeUnmount(() => window.removeEventListener('resize', onResize))
+    return { theme, setTheme, prefs, drawerWidth, searchModeOptions: SEARCH_MODE_OPTIONS }
   }
 })
 </script>
@@ -172,7 +186,7 @@ export default defineComponent({
 
 .seg-btn {
   flex: 1;
-  height: 30px;
+  min-height: 34px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;

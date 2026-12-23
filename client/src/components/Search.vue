@@ -52,49 +52,45 @@
 import { defineComponent } from 'vue'
 import { SearchOutlined } from '@ant-design/icons-vue'
 import { prefs, type SearchModeKey } from '../composables/usePrefs'
+import { resolveSearchUrl } from '../utils/uiHelpers'
 
 interface ModeDef {
   key: SearchModeKey
   label: string
   placeholder: string
   web: boolean
-  url?: (q: string) => string
 }
 
 const MODES: ModeDef[] = [
   {
     key: 'local',
     label: '站内书签',
-    placeholder: '搜索全部书签，或输入网址回车直达…',
+    placeholder: '搜索书签，或输入网址…',
     web: false
   },
   {
     key: 'bing',
     label: 'Bing',
     placeholder: '使用 Bing 搜索全网…',
-    web: true,
-    url: (q) => `https://cn.bing.com/search?q=${q}`
+    web: true
   },
   {
     key: 'baidu',
     label: '百度',
     placeholder: '使用百度搜索全网…',
-    web: true,
-    url: (q) => `https://www.baidu.com/s?wd=${q}`
+    web: true
   },
   {
     key: 'google',
     label: 'Google',
     placeholder: '使用 Google 搜索全网…',
-    web: true,
-    url: (q) => `https://www.google.com/search?q=${q}`
+    web: true
   },
   {
     key: 'github',
     label: 'GitHub',
-    placeholder: '搜索 GitHub 仓库与代码…',
-    web: true,
-    url: (q) => `https://github.com/search?q=${q}`
+    placeholder: '搜索 GitHub 仓库…',
+    web: true
   }
 ]
 
@@ -102,7 +98,8 @@ export default defineComponent({
   name: 'Search',
   components: { SearchOutlined },
   props: {
-    modelValue: { type: String, default: '' }
+    modelValue: { type: String, default: '' },
+    hasLocalMatches: { type: Boolean, default: false }
   },
   emits: ['update:modelValue', 'mode-change', 'open-cmd'],
   data() {
@@ -153,15 +150,9 @@ export default defineComponent({
       this.runSearch()
     },
     runSearch() {
-      const q = this.modelValue.trim()
-      if (!q) return
-      if (/^(https?:\/\/)?[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/i.test(q)) {
-        const target = /^https?:\/\//i.test(q) ? q : `https://${q}`
+      const target = resolveSearchUrl(this.modelValue, this.currentMode.key, this.hasLocalMatches)
+      if (target) {
         window.open(target, '_blank', 'noopener,noreferrer')
-        return
-      }
-      if (this.currentMode.web && this.currentMode.url) {
-        window.open(this.currentMode.url(encodeURIComponent(q)), '_blank', 'noopener,noreferrer')
       }
     }
   }
@@ -179,7 +170,7 @@ export default defineComponent({
   border-radius: var(--radius-ctrl);
   display: flex;
   align-items: center;
-  padding: 0 8px 0 10px;
+  padding: 0 8px 0 8px;
   gap: 8px;
   transition: border-color 0.14s, background 0.14s;
 
@@ -205,7 +196,7 @@ export default defineComponent({
 }
 
 .omnibar-mode {
-  height: 24px;
+  height: 26px;
   padding: 0 8px;
   border-radius: 5px;
   border: 1px solid var(--border);
@@ -226,8 +217,8 @@ export default defineComponent({
 }
 
 .clear-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border: none;
   border-radius: 50%;
   background: transparent;
@@ -244,8 +235,8 @@ export default defineComponent({
 }
 
 .go-btn {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border: none;
   border-radius: 6px;
   background: var(--primary);
@@ -276,6 +267,15 @@ export default defineComponent({
 }
 
 @media (max-width: 768px) {
+  .omnibar {
+    height: 40px;
+  }
+
+  .omnibar-mode {
+    height: 30px;
+    padding: 0 9px;
+  }
+
   .kbd-btn {
     display: none;
   }

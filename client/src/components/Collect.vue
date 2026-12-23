@@ -7,10 +7,15 @@
       </div>
     </div>
 
-    <div class="composer-card app-panel">
+    <form class="composer-card app-panel" novalidate @submit.prevent="submit">
       <div class="url-row">
         <a-input
+          ref="hrefInputRef"
           v-model:value="href"
+          type="url"
+          inputmode="url"
+          autocomplete="off"
+          aria-label="文章原文链接"
           placeholder="粘贴文章链接（http/https）"
           :maxlength="2048"
           @blur="onHrefBlur"
@@ -20,20 +25,29 @@
       </div>
       <div class="field">
         <a-input
+          ref="titleInputRef"
           v-model:value="title"
+          aria-label="文章标题"
           placeholder="文章标题（必填）"
           :maxlength="120"
           @keydown.enter="onEnter"
         />
       </div>
       <div class="field">
-        <a-textarea v-model:value="note" :rows="2" placeholder="阅读备注（可选）" :maxlength="500" />
+        <a-textarea
+          v-model:value="note"
+          aria-label="阅读备注"
+          :rows="2"
+          placeholder="阅读备注（可选）"
+          :maxlength="500"
+        />
       </div>
+      <div v-if="formError" class="form-error" role="alert">{{ formError }}</div>
       <div class="composer-actions">
         <span class="me">以 {{ username }} 身份收藏</span>
-        <a-button type="primary" :loading="posting" @click="submit">加入稍后读</a-button>
+        <a-button type="primary" html-type="submit" :loading="posting">加入稍后读</a-button>
       </div>
-    </div>
+    </form>
 
     <div class="filter-bar">
       <div class="tabs" role="tablist" aria-label="收藏状态筛选">
@@ -53,56 +67,73 @@
       <a-input
         v-model:value="keyword"
         class="filter-search"
+        aria-label="搜索收藏文章"
         placeholder="搜索标题、链接或备注…"
         allow-clear
       />
     </div>
 
     <div class="list-panel app-panel">
-      <a-spin :spinning="loading">
-        <div v-if="filteredList.length === 0" class="empty-box">
-          {{ list.length === 0 ? '还没有收藏，看到好文章先存下来' : '没有符合筛选条件的收藏' }}
-        </div>
-        <div v-else class="collect-list">
-          <div v-for="item in filteredList" :key="item.id" class="collect-row">
-            <Favicon :href="item.href" :name="item.title" :size="28" />
-            <div class="row-body">
-              <a
-                :href="safeHref(item.href)"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="item-title"
-                :class="{ read: item.is_read }"
-              >
-                {{ item.title }}
-              </a>
-              <div v-if="item.note" class="item-note">{{ item.note }}</div>
-              <div class="item-meta">
-                <span class="pill" :class="item.is_read ? 'pill-ok' : 'pill-warn'">
-                  {{ item.is_read ? '已读' : '未读' }}
-                </span>
-                <span class="host">{{ hostOf(item.href) }}</span>
-                <span class="time">{{ relativeTime(item.created_at) }}</span>
-              </div>
-            </div>
-            <div class="row-ops">
-              <button type="button" class="op-text" @click="toggle(item)">
-                {{ item.is_read ? '标未读' : '标已读' }}
-              </button>
-              <button type="button" class="op-text" @click="openEdit(item)">编辑</button>
-              <button type="button" class="op-text" @click="promoteToBookmark(item)">转书签</button>
-              <a-popconfirm
-                title="确定删除该收藏？"
-                ok-text="删除"
-                cancel-text="取消"
-                @confirm="onDelete(item.id)"
-              >
-                <button type="button" class="op-text danger">删除</button>
-              </a-popconfirm>
-            </div>
+      <!-- 静态骨架加载态（UI-05） -->
+      <div v-if="isInitialLoading" class="sk-rows" aria-busy="true" aria-label="收藏加载中">
+        <div v-for="n in 4" :key="n" class="sk-row">
+          <span class="sk-icon" />
+          <div class="sk-lines">
+            <span class="sk-bar sk-1" />
+            <span class="sk-bar sk-2" />
           </div>
         </div>
-      </a-spin>
+      </div>
+
+      <!-- 块内错误态 + 重试按钮（UI-03） -->
+      <div v-else-if="collectionsError && list.length === 0" class="error-box" role="alert">
+        <p>收藏列表加载失败，请检查网络后重试。</p>
+        <a-button type="primary" @click="load">重新加载</a-button>
+      </div>
+
+      <div v-else-if="filteredList.length === 0" class="empty-box">
+        {{ list.length === 0 ? '还没有收藏，看到好文章先存下来' : '没有符合筛选条件的收藏' }}
+      </div>
+
+      <div v-else class="collect-list">
+        <div v-for="item in filteredList" :key="item.id" class="collect-row">
+          <Favicon :href="item.href" :name="item.title" :size="28" />
+          <div class="row-body">
+            <a
+              :href="safeHref(item.href)"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="item-title"
+              :class="{ read: item.is_read }"
+            >
+              {{ item.title }}
+            </a>
+            <div v-if="item.note" class="item-note">{{ item.note }}</div>
+            <div class="item-meta">
+              <span class="pill" :class="item.is_read ? 'pill-ok' : 'pill-warn'">
+                {{ item.is_read ? '已读' : '未读' }}
+              </span>
+              <span class="host">{{ hostOf(item.href) }}</span>
+              <span class="time">{{ relativeTime(item.created_at) }}</span>
+            </div>
+          </div>
+          <div class="row-ops">
+            <button type="button" class="op-text" @click="toggle(item)">
+              {{ item.is_read ? '标未读' : '标已读' }}
+            </button>
+            <button type="button" class="op-text" @click="openEdit(item)">编辑</button>
+            <button type="button" class="op-text" @click="promoteToBookmark(item)">转书签</button>
+            <a-popconfirm
+              title="确定删除该收藏？"
+              ok-text="删除"
+              cancel-text="取消"
+              @confirm="onDelete(item.id)"
+            >
+              <button type="button" class="op-text danger">删除</button>
+            </a-popconfirm>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- 编辑收藏弹窗 -->
@@ -117,22 +148,31 @@
     >
       <div class="modal-field">
         <label for="edit-c-title">标题</label>
-        <a-input id="edit-c-title" v-model:value="editTitle" :maxlength="120" />
+        <a-input id="edit-c-title" ref="editTitleRef" v-model:value="editTitle" :maxlength="120" />
       </div>
       <div class="modal-field">
         <label for="edit-c-href">链接</label>
-        <a-input id="edit-c-href" v-model:value="editHref" :maxlength="2048" />
+        <a-input
+          id="edit-c-href"
+          ref="editHrefRef"
+          v-model:value="editHref"
+          type="url"
+          inputmode="url"
+          autocomplete="off"
+          :maxlength="2048"
+        />
       </div>
       <div class="modal-field">
         <label for="edit-c-note">备注</label>
         <a-textarea id="edit-c-note" v-model:value="editNote" :rows="3" :maxlength="500" />
       </div>
+      <div v-if="editError" class="form-error" role="alert">{{ editError }}</div>
     </a-modal>
   </div>
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { message } from 'ant-design-vue'
 import Favicon from './Favicon.vue'
 import {
@@ -159,9 +199,9 @@ export default defineComponent({
       title: '',
       href: '',
       note: '',
+      formError: '',
       posting: false,
       fetchingMeta: false,
-      loading: false,
       statusFilter: 'all' as FilterKey,
       keyword: '',
       editOpen: false,
@@ -169,7 +209,8 @@ export default defineComponent({
       editId: null as number | null,
       editTitle: '',
       editHref: '',
-      editNote: ''
+      editNote: '',
+      editError: ''
     }
   },
   computed: {
@@ -178,6 +219,12 @@ export default defineComponent({
     },
     list(): Collection[] {
       return store.collections
+    },
+    collectionsError(): boolean {
+      return store.collectionsError
+    },
+    isInitialLoading(): boolean {
+      return store.loadingCollections && !store.collectionsLoaded && this.list.length === 0
     },
     unreadCount(): number {
       return this.list.filter((i) => !i.is_read).length
@@ -204,7 +251,7 @@ export default defineComponent({
     }
   },
   mounted() {
-    if (!store.collectionsLoaded) this.load()
+    if (!store.collectionsLoaded && !store.loadingCollections) this.load()
   },
   methods: {
     relativeTime,
@@ -218,8 +265,15 @@ export default defineComponent({
         return ''
       }
     },
+    focusRef(refName: 'hrefInputRef' | 'titleInputRef' | 'editTitleRef' | 'editHrefRef') {
+      nextTick(() => {
+        const comp = this.$refs[refName] as { focus?: () => void } | undefined
+        comp?.focus?.()
+      })
+    },
     onEnter(e: KeyboardEvent) {
       if (e.isComposing) return
+      e.preventDefault()
       this.submit()
     },
     onHrefBlur() {
@@ -230,9 +284,11 @@ export default defineComponent({
     async autoFetchTitle() {
       const raw = this.href.trim()
       if (!/^https?:\/\//i.test(raw)) {
-        message.warning('请先输入以 http:// 或 https:// 开头的链接')
+        this.formError = '请先输入以 http:// 或 https:// 开头的链接'
+        this.focusRef('hrefInputRef')
         return
       }
+      this.formError = ''
       this.fetchingMeta = true
       try {
         const meta = await fetchPageMeta(raw)
@@ -245,23 +301,27 @@ export default defineComponent({
       }
     },
     async load() {
-      this.loading = true
       try {
         await loadCollections()
       } catch {
-        message.error('收藏加载失败')
-      } finally {
-        this.loading = false
+        /* 错误由块内 error-box 展示 */
       }
     },
     async submit() {
       const title = this.title.trim()
       const href = this.href.trim()
       const note = this.note.trim()
-      if (!title || !href) {
-        message.warning('标题和链接不能为空')
+      if (!href || !/^https?:\/\/\S+$/i.test(href)) {
+        this.formError = '请输入有效的 http:// 或 https:// 文章链接'
+        this.focusRef('hrefInputRef')
         return
       }
+      if (!title) {
+        this.formError = '请输入文章标题'
+        this.focusRef('titleInputRef')
+        return
+      }
+      this.formError = ''
       this.posting = true
       try {
         await addCollection({ href, title, note })
@@ -270,7 +330,7 @@ export default defineComponent({
         this.note = ''
         message.success('已加入稍后读')
       } catch (e) {
-        message.error(getApiError(e, '收藏失败'))
+        this.formError = getApiError(e, '收藏失败')
       } finally {
         this.posting = false
       }
@@ -280,6 +340,7 @@ export default defineComponent({
       this.editTitle = item.title
       this.editHref = item.href
       this.editNote = item.note || ''
+      this.editError = ''
       this.editOpen = true
     },
     async saveEdit() {
@@ -287,17 +348,24 @@ export default defineComponent({
       const title = this.editTitle.trim()
       const href = this.editHref.trim()
       const note = this.editNote.trim()
-      if (!title || !href) {
-        message.warning('标题和链接不能为空')
+      if (!title) {
+        this.editError = '标题不能为空'
+        this.focusRef('editTitleRef')
         return
       }
+      if (!href || !/^https?:\/\/\S+$/i.test(href)) {
+        this.editError = '请输入有效的 http:// 或 https:// 链接'
+        this.focusRef('editHrefRef')
+        return
+      }
+      this.editError = ''
       this.savingEdit = true
       try {
         await updateCollection(this.editId, { title, href, note })
         this.editOpen = false
         message.success('已保存')
       } catch (e) {
-        message.error(getApiError(e, '保存失败'))
+        this.editError = getApiError(e, '保存失败')
       } finally {
         this.savingEdit = false
       }
@@ -373,6 +441,12 @@ export default defineComponent({
   }
 }
 
+.form-error {
+  margin: 0 0 10px;
+  color: var(--negative);
+  font-size: 13px;
+}
+
 .filter-bar {
   display: flex;
   align-items: center;
@@ -392,7 +466,7 @@ export default defineComponent({
 }
 
 .tab-btn {
-  height: 28px;
+  min-height: 30px;
   padding: 0 11px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -416,6 +490,64 @@ export default defineComponent({
 
 .list-panel {
   overflow: hidden;
+}
+
+.sk-rows {
+  padding: 8px 18px;
+}
+
+.sk-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--rule);
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
+.sk-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--raised);
+  flex-shrink: 0;
+}
+
+.sk-lines {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sk-bar {
+  display: block;
+  border-radius: 4px;
+  background: var(--raised);
+}
+
+.sk-1 {
+  width: 55%;
+  height: 15px;
+}
+
+.sk-2 {
+  width: 35%;
+  height: 12px;
+}
+
+.error-box {
+  padding: 32px 20px;
+  text-align: center;
+  color: var(--text-2);
+  font-size: 14px;
+
+  p {
+    margin: 0 0 14px;
+  }
 }
 
 .empty-box {
@@ -509,7 +641,7 @@ export default defineComponent({
 .row-ops {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -520,8 +652,8 @@ export default defineComponent({
   font-size: 13px;
   font-family: inherit;
   cursor: pointer;
-  padding: 2px 4px;
-  border-radius: 4px;
+  padding: 4px 6px;
+  border-radius: 5px;
 
   &:hover {
     color: var(--text-1);
@@ -548,6 +680,10 @@ export default defineComponent({
 }
 
 @media (max-width: 680px) {
+  .tab-btn {
+    min-height: 38px;
+  }
+
   .filter-search {
     width: 100%;
   }
@@ -559,6 +695,12 @@ export default defineComponent({
   .row-ops {
     width: 100%;
     padding-top: 4px;
+    flex-wrap: wrap;
+  }
+
+  .op-text {
+    min-height: 36px;
+    padding: 6px 10px;
   }
 }
 </style>

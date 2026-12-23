@@ -12,6 +12,7 @@
       <label for="pw-current">当前密码</label>
       <a-input-password
         id="pw-current"
+        ref="currentRef"
         v-model:value="currentPassword"
         autocomplete="current-password"
         @press-enter="onOk"
@@ -21,6 +22,7 @@
       <label for="pw-new">新密码</label>
       <a-input-password
         id="pw-new"
+        ref="newRef"
         v-model:value="newPassword"
         placeholder="至少 8 位"
         autocomplete="new-password"
@@ -31,16 +33,18 @@
       <label for="pw-confirm">确认新密码</label>
       <a-input-password
         id="pw-confirm"
+        ref="confirmRef"
         v-model:value="confirmPassword"
         autocomplete="new-password"
         @press-enter="onOk"
       />
     </div>
+    <div v-if="formError" class="form-error" role="alert">{{ formError }}</div>
   </a-modal>
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { message } from 'ant-design-vue'
 import { changePassword } from '../store'
 import { getApiError } from '../utils/api'
@@ -56,7 +60,8 @@ export default defineComponent({
       saving: false,
       currentPassword: '',
       newPassword: '',
-      confirmPassword: ''
+      confirmPassword: '',
+      formError: ''
     }
   },
   methods: {
@@ -64,25 +69,36 @@ export default defineComponent({
       this.currentPassword = ''
       this.newPassword = ''
       this.confirmPassword = ''
+      this.formError = ''
       this.saving = false
+    },
+    focusRef(name: 'currentRef' | 'newRef' | 'confirmRef') {
+      nextTick(() => {
+        const comp = this.$refs[name] as { focus?: () => void } | undefined
+        comp?.focus?.()
+      })
     },
     onCancel() {
       this.reset()
       this.$emit('close')
     },
     async onOk() {
-      if (!this.currentPassword || !this.newPassword) {
-        message.warning('密码不能为空')
+      if (!this.currentPassword) {
+        this.formError = '请输入当前密码'
+        this.focusRef('currentRef')
         return
       }
       if (this.newPassword.length < 8) {
-        message.warning('新密码至少 8 位')
+        this.formError = '新密码至少 8 位'
+        this.focusRef('newRef')
         return
       }
       if (this.newPassword !== this.confirmPassword) {
-        message.warning('两次输入的新密码不一致')
+        this.formError = '两次输入的新密码不一致'
+        this.focusRef('confirmRef')
         return
       }
+      this.formError = ''
       this.saving = true
       try {
         await changePassword(this.currentPassword, this.newPassword)
@@ -90,7 +106,7 @@ export default defineComponent({
         this.reset()
         this.$emit('close')
       } catch (e) {
-        message.error(getApiError(e, '修改失败'))
+        this.formError = getApiError(e, '修改失败')
       } finally {
         this.saving = false
       }
@@ -105,7 +121,7 @@ export default defineComponent({
   align-items: center;
   margin: 16px 0;
 
-  label {
+  > label {
     width: 88px;
     flex-shrink: 0;
     color: var(--text-2);
@@ -115,5 +131,11 @@ export default defineComponent({
   :deep(.ant-input-password) {
     flex: 1;
   }
+}
+
+.form-error {
+  margin-left: 88px;
+  color: var(--negative);
+  font-size: 13px;
 }
 </style>

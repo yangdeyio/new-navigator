@@ -29,43 +29,47 @@
         <h1 class="logo">一览</h1>
       </div>
       <p class="subtitle">一览无余，一触即达</p>
-      <div class="field-group">
-        <label class="field-label" for="login-username">用户名</label>
-        <a-input
-          id="login-username"
-          v-model:value="username"
+      <form novalidate @submit.prevent="submit">
+        <div class="field-group">
+          <label class="field-label" for="login-username">用户名</label>
+          <a-input
+            id="login-username"
+            ref="usernameRef"
+            v-model:value="username"
+            size="large"
+            autocomplete="username"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="请输入用户名"
+          >
+            <template #prefix><UserOutlined /></template>
+          </a-input>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="login-password">密码</label>
+          <a-input-password
+            id="login-password"
+            ref="passwordRef"
+            v-model:value="password"
+            size="large"
+            autocomplete="current-password"
+            placeholder="请输入密码"
+          >
+            <template #prefix><LockOutlined /></template>
+          </a-input-password>
+        </div>
+        <div class="error" role="alert">{{ error }}</div>
+        <a-button
+          class="submit"
+          type="primary"
+          html-type="submit"
           size="large"
-          autocomplete="username"
-          placeholder="请输入用户名"
-          @press-enter="submit"
+          block
+          :loading="loading"
         >
-          <template #prefix><UserOutlined /></template>
-        </a-input>
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="login-password">密码</label>
-        <a-input-password
-          id="login-password"
-          v-model:value="password"
-          size="large"
-          autocomplete="current-password"
-          placeholder="请输入密码"
-          @press-enter="submit"
-        >
-          <template #prefix><LockOutlined /></template>
-        </a-input-password>
-      </div>
-      <div class="error" role="alert">{{ error }}</div>
-      <a-button
-        class="submit"
-        type="primary"
-        size="large"
-        block
-        :loading="loading"
-        @click="submit"
-      >
-        登录
-      </a-button>
+          登录
+        </a-button>
+      </form>
       <div class="hint">
         <span v-if="!allowRegister">账号由管理员分配，暂不开放自助注册</span>
         <router-link v-else class="link" to="/register">没有账号？立即注册</router-link>
@@ -74,7 +78,7 @@
   </div>
 </template>
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import axios from 'axios'
 import { UserOutlined, LockOutlined } from '@ant-design/icons-vue'
 import { store, login } from '../store'
@@ -117,9 +121,21 @@ export default defineComponent({
     }
   },
   methods: {
+    focusRef(name: 'usernameRef' | 'passwordRef') {
+      nextTick(() => {
+        const comp = this.$refs[name] as { focus?: () => void } | undefined
+        comp?.focus?.()
+      })
+    },
     async submit() {
-      if (!this.username.trim() || !this.password) {
-        this.error = '请输入用户名和密码'
+      if (!this.username.trim()) {
+        this.error = '请输入用户名'
+        this.focusRef('usernameRef')
+        return
+      }
+      if (!this.password) {
+        this.error = '请输入密码'
+        this.focusRef('passwordRef')
         return
       }
       this.loading = true
