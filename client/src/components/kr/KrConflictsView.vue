@@ -89,19 +89,21 @@
               <div class="cmp-cell">
                 <span class="side-tag new">新卡 / 参照</span>
                 <button
+                  v-if="item.target_card"
                   type="button"
                   class="card-link-btn"
                   @click="$emit('open-card', item.target_card.id)"
                 >
                   {{ item.target_card.title }}
                 </button>
+                <span v-else class="muted">—</span>
               </div>
             </div>
 
             <div class="cmp-row">
               <div class="cmp-label">一句话机制</div>
               <div class="cmp-cell">{{ item.source_card.one_liner || '—' }}</div>
-              <div class="cmp-cell">{{ item.target_card.one_liner || '—' }}</div>
+              <div class="cmp-cell">{{ item.target_card?.one_liner || '—' }}</div>
             </div>
 
             <div class="cmp-row">
@@ -117,9 +119,11 @@
                 </span>
               </div>
               <div class="cmp-cell">
-                <div v-if="item.target_card.implicit_assumptions.length === 0" class="muted">—</div>
+                <div v-if="!item.target_card || item.target_card.implicit_assumptions.length === 0" class="muted">
+                  —
+                </div>
                 <span
-                  v-for="(a, idx) in item.target_card.implicit_assumptions"
+                  v-for="(a, idx) in item.target_card?.implicit_assumptions || []"
                   :key="idx"
                   class="cmp-tag premise"
                 >
@@ -141,9 +145,9 @@
                 </span>
               </div>
               <div class="cmp-cell">
-                <div v-if="item.target_card.boundaries.length === 0" class="muted">—</div>
+                <div v-if="!item.target_card || item.target_card.boundaries.length === 0" class="muted">—</div>
                 <span
-                  v-for="(b, idx) in item.target_card.boundaries"
+                  v-for="(b, idx) in item.target_card?.boundaries || []"
                   :key="idx"
                   class="cmp-tag boundary"
                 >
@@ -214,10 +218,16 @@
             <button type="button" class="card-link-btn" @click="$emit('open-card', rel.source_card.id)">
               {{ rel.source_card.title }}
             </button>
-            <span class="pair-arrow">⇄</span>
-            <button type="button" class="card-link-btn" @click="$emit('open-card', rel.target_card.id)">
-              {{ rel.target_card.title }}
-            </button>
+            <template v-if="rel.target_card">
+              <span class="pair-arrow">⇄</span>
+              <button type="button" class="card-link-btn" @click="$emit('open-card', rel.target_card.id)">
+                {{ rel.target_card.title }}
+              </button>
+            </template>
+            <template v-else-if="rel.transfer_domain">
+              <span class="pair-arrow">→</span>
+              <span class="rel-domain-target">{{ rel.transfer_domain }}</span>
+            </template>
           </div>
           <p v-if="rel.summary" class="rel-summary">{{ rel.summary }}</p>
           <div v-if="rel.transfer_action" class="rel-action-box">
@@ -680,6 +690,15 @@ export default defineComponent({
   font-size: 12.5px;
   color: var(--text-2);
   font-weight: 500;
+}
+
+.rel-domain-target {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--positive-bg);
+  color: var(--positive);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .rel-cards-pair {

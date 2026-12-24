@@ -3,6 +3,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { JSDOM } from 'jsdom'
+import * as Vue from 'vue'
+import { parse as parseSfc, compileTemplate } from '@vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { constantTimeEqual } from '../functions/lib/auth.ts'
 import { authenticateKrSync } from '../functions/lib/krAuth.ts'
 import {
@@ -15,6 +19,7 @@ import {
   isTimestampNewer,
   normalizeUrl,
   parseUtcTimestampMs,
+  readJsonObject,
   sanitizeHttpUrl,
   tokenizeSearchQuery,
   type KrDb
@@ -53,6 +58,10 @@ function createSqliteD1(): { db: KrDb; raw: DatabaseSync } {
   function makePrepared(sql: string, bound: unknown[] = []) {
     return {
       bind(...values: unknown[]) {
+        // 模拟 Cloudflare D1 单条 SQL 最多 100 个绑定参数的硬上限
+        if (values.length > 100) {
+          throw new Error(`D1_ERROR: too many SQL variables (${values.length} > 100)`)
+        }
         return makePrepared(sql, values)
       },
       async first<T = Record<string, unknown>>(): Promise<T | null> {
@@ -683,4 +692,485 @@ test('listKrCards filters by query, domains, platforms and retryKrQueueItem requ
     assert.equal(retried.item.retries, 1)
     assert.equal(retried.item.error_message, '')
   }
+})
+
+// ============================================================
+// 8. P1/P2 专项回归用例（6 类核心回归 + P2 边界防护）
+// ============================================================
+
+test('transfer relation with empty target_card_id and 4-segment relation_key round-trips end-to-end', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  const pushRes = await pushKrSync(db, 1, {
+    cards: [
+      {
+        id: 'card-bio',
+        title: '免疫系统负反馈机制',
+        one_liner: '通过调节性 T 细胞抑制过度免疫应答',
+        digested_at: '2026-12-24T00:00:00Z'
+      }
+    ],
+    relations: [
+      {
+        // 不传 relation_key，校验 4 段式 fallback `${source}|${target}|${type}|0`
+        source_card_id: 'card-bio',
+        target_card_id: '',
+        relation_type: 'transfer',
+        summary: '可将负反馈熔断思想迁移到微服务限流系统',
+        transfer_domain: '分布式系统架构',
+        transfer_action: '在网关层引入自适应背压与熔断阈值'
+      }
+    ]
+  })
+  assert.equal(pushRes.upserted_relations, 1)
+
+  const savedRel = raw
+    .prepare('SELECT relation_key, target_card_id FROM kr_relations WHERE user_id = 1')
+    .get() as { relation_key: string; target_card_id: string }
+  assert.equal(savedRel.relation_key, 'card-bio||transfer|0')
+  assert.equal(savedRel.target_card_id, '')
+
+  const detail = await getKrCardDetail(db, 1, 'card-bio')
+  assert.ok(detail)
+  assert.equal(detail.relations.length, 1)
+  assert.equal(detail.relations[0].relation_type, 'transfer')
+  assert.equal(detail.relations[0].peer_card, null)
+  assert.equal(detail.relations[0].transfer_domain, '分布式系统架构')
+  assert.equal(detail.relations[0].transfer_action, '在网关层引入自适应背压与熔断阈值')
+
+  const list = await listKrConflictsAndRelations(db, 1)
+  assert.equal(list.conflicts.length, 0)
+  assert.equal(list.relations.length, 1)
+  assert.equal(list.relations[0].source_card.id, 'card-bio')
+  assert.equal(list.relations[0].target_card, null)
+  assert.equal(list.relations[0].transfer_domain, '分布式系统架构')
+})
+
+test('LWW preserves cloud verdict/rating on equal UTC timestamps (Z vs +08:00) and empty timestamps, and protects fresh queue retry', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  await pushKrSync(db, 1, {
+    cards: [
+      { id: 'c1', title: 'C1' },
+      { id: 'c2', title: 'C2' }
+    ],
+    relations: [
+      {
+        relation_key: 'c1|c2|conflict|0',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-23T00:00:00.000Z'
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'q-lww',
+        card_id: 'c1',
+        question: 'Q',
+        reference_answer: 'A'
+      }
+    ]
+  })
+
+  // 云端写入裁决与评分：2026-12-24T00:00:00.000Z
+  await updateRelationVerdict(db, 1, 'c1|c2|conflict|0', 'coexist', '2026-12-24T00:00:00.000Z')
+  await rateKrFeynmanCard(db, 1, 'q-lww', 'mastered', Date.parse('2026-12-24T00:00:00.000Z'))
+
+  // 1) 相等时间戳（+08:00 等价于 00:00:00.000Z）尝试覆写 -> 必须保留云端值
+  await pushKrSync(db, 1, {
+    relations: [
+      {
+        relation_key: 'c1|c2|conflict|0',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T08:00:00+08:00'
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'q-lww',
+        card_id: 'c1',
+        question: 'Q',
+        reference_answer: 'A',
+        attempts: 0,
+        last_rating: 'missed',
+        rating_updated_at: '2026-12-24T08:00:00+08:00'
+      }
+    ]
+  })
+
+  // 2) 空时间戳尝试覆写 -> 必须保留云端值
+  await pushKrSync(db, 1, {
+    relations: [
+      {
+        relation_key: 'c1|c2|conflict|0',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'supersede',
+        verdict_updated_at: ''
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'q-lww',
+        card_id: 'c1',
+        question: 'Q',
+        reference_answer: 'A',
+        attempts: 0,
+        last_rating: '',
+        rating_updated_at: ''
+      }
+    ]
+  })
+
+  const rel = raw
+    .prepare("SELECT verdict, verdict_updated_at FROM kr_relations WHERE relation_key = 'c1|c2|conflict|0'")
+    .get() as { verdict: string; verdict_updated_at: string }
+  assert.equal(rel.verdict, 'coexist')
+  assert.equal(rel.verdict_updated_at, '2026-12-24T00:00:00.000Z')
+
+  const fc = raw
+    .prepare("SELECT attempts, last_rating, rating_updated_at FROM kr_feynman_cards WHERE quiz_id = 'q-lww'")
+    .get() as { attempts: number; last_rating: string; rating_updated_at: string }
+  assert.equal(fc.attempts, 1)
+  assert.equal(fc.last_rating, 'mastered')
+
+  // 3) 严格更新的时间戳（+1s）允许覆写
+  await pushKrSync(db, 1, {
+    relations: [
+      {
+        relation_key: 'c1|c2|conflict|0',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'supersede',
+        verdict_updated_at: '2026-12-24T08:00:01+08:00'
+      }
+    ]
+  })
+  const relUpdated = raw
+    .prepare("SELECT verdict FROM kr_relations WHERE relation_key = 'c1|c2|conflict|0'")
+    .get() as { verdict: string }
+  assert.equal(relUpdated.verdict, 'supersede')
+
+  // 4) 队列旧 failed 不得覆盖 Web 刚重试的较新 queued
+  const enq = await enqueueKrUrl(
+    db,
+    1,
+    { url: 'https://example.com/retry-race' },
+    '2026-12-24T00:00:00.000Z'
+  )
+  assert.equal(enq.ok, true)
+  if (!enq.ok) return
+  await pushKrSync(db, 1, {
+    queue_updates: [
+      {
+        cloud_queue_id: enq.item.id,
+        status: 'failed',
+        error_message: 'timeout',
+        updated_at: '2026-12-24T00:01:00.000Z'
+      }
+    ]
+  })
+  await retryKrQueueItem(db, 1, enq.item.id, '2026-12-24T00:02:00.000Z')
+  // 旧的 failed 更新（00:01:00Z <= 00:02:00Z）被忽略
+  await pushKrSync(db, 1, {
+    queue_updates: [
+      {
+        cloud_queue_id: enq.item.id,
+        status: 'failed',
+        error_message: 'stale timeout',
+        updated_at: '2026-12-24T00:01:00.000Z'
+      }
+    ]
+  })
+  const qAfter = raw
+    .prepare('SELECT status, error_message FROM kr_queue WHERE id = ?')
+    .get(enq.item.id) as { status: string; error_message: string }
+  assert.equal(qAfter.status, 'queued')
+  assert.equal(qAfter.error_message, '')
+})
+
+test('cross-user IDOR isolation blocks reading/mutating other users records and foreign collection_id', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  raw.exec(`
+    INSERT INTO collections (id, user_id, href, title, is_read)
+      VALUES (301, 2, 'https://example.com/alice-secret', 'Alice Secret', 0);
+  `)
+
+  await pushKrSync(db, 1, {
+    cards: [
+      { id: 'u1-c1', title: 'Blake Card 1' },
+      { id: 'u1-c2', title: 'Blake Card 2' }
+    ],
+    relations: [
+      {
+        relation_key: 'u1-c1|u1-c2|conflict|0',
+        source_card_id: 'u1-c1',
+        target_card_id: 'u1-c2',
+        relation_type: 'conflict',
+        verdict: 'pending'
+      }
+    ],
+    feynman_cards: [
+      { quiz_id: 'u1-q1', card_id: 'u1-c1', question: 'Q', reference_answer: 'A' }
+    ]
+  })
+  const u1Queue = await enqueueKrUrl(db, 1, { url: 'https://example.com/u1-only' })
+  assert.equal(u1Queue.ok, true)
+  if (!u1Queue.ok) return
+
+  // 用户 2 越权访问/修改用户 1 的卡片、裁决、费曼题、队列项全部失败
+  assert.equal(await getKrCardDetail(db, 2, 'u1-c1'), null)
+  const badVerdict = await updateRelationVerdict(db, 2, 'u1-c1|u1-c2|conflict|0', 'coexist')
+  assert.equal(badVerdict.ok, false)
+  if (!badVerdict.ok) assert.equal(badVerdict.status, 404)
+
+  const badRate = await rateKrFeynmanCard(db, 2, 'u1-q1', 'mastered')
+  assert.equal(badRate.ok, false)
+  if (!badRate.ok) assert.equal(badRate.status, 404)
+
+  const badRetry = await retryKrQueueItem(db, 2, u1Queue.item.id)
+  assert.equal(badRetry.ok, false)
+  if (!badRetry.ok) assert.equal(badRetry.status, 404)
+
+  // 用户 1 投喂时携带用户 2 的 collection_id=301 -> 404 拒绝
+  const foreignColEnq = await enqueueKrUrl(db, 1, {
+    url: 'https://example.com/alice-secret',
+    collection_id: 301
+  })
+  assert.equal(foreignColEnq.ok, false)
+  if (!foreignColEnq.ok) assert.equal(foreignColEnq.status, 404)
+
+  // 用户 1 pushKrSync 携带用户 2 的 collection_id=301 -> 绝不回标用户 2 的 collections.is_read
+  await pushKrSync(db, 1, {
+    queue_updates: [
+      {
+        url: 'https://example.com/alice-secret',
+        status: 'done',
+        card_id: 'u1-c1',
+        collection_id: 301
+      }
+    ]
+  })
+  const aliceCol = raw.prepare('SELECT is_read FROM collections WHERE id = 301').get() as {
+    is_read: number
+  }
+  assert.equal(aliceCol.is_read, 0)
+})
+
+test('0006 migration is idempotent, enqueueKrUrl rejects XSS schemes with 400, whitespace token returns 503, and normalizeUrl aligns twitter/youtu.be', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  // 重复执行 0006_knowledge_ruminator.sql 必须完全幂等不报错
+  const sql0006 = readFileSync(
+    resolve(import.meta.dirname, '../migrations/0006_knowledge_ruminator.sql'),
+    'utf8'
+  )
+  assert.doesNotThrow(() => raw.exec(sql0006))
+
+  // enqueueKrUrl 严格拒绝 javascript: / data: 返回 400
+  for (const badUrl of [
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'vbscript:msgbox(1)',
+    'not-a-url'
+  ]) {
+    const res = await enqueueKrUrl(db, 1, { url: badUrl })
+    assert.equal(res.ok, false)
+    if (!res.ok) assert.equal(res.status, 400)
+  }
+
+  // readJsonObject 拒绝 null / 数组，返回 null（路由层统一回 400 而非 500）
+  const nullReq = { json: async () => null } as unknown as Request
+  const arrReq = { json: async () => ['a'] } as unknown as Request
+  assert.equal(await readJsonObject(nullReq), null)
+  assert.equal(await readJsonObject(arrReq), null)
+
+  // 32 个纯空格环境变量不得绕过 503
+  const wsAuth = await authenticateKrSync(makeAuthReq(`Bearer ${' '.repeat(32)}`), {
+    DB: db,
+    KR_SYNC_TOKEN: ' '.repeat(32),
+    KR_SYNC_USER_ID: '1'
+  })
+  assert.equal(wsAuth.ok, false)
+  if (!wsAuth.ok) assert.equal(wsAuth.response.status, 503)
+
+  // normalizeUrl 对齐 twitter.com <-> x.com 与 youtu.be <-> youtube.com/watch
+  assert.equal(
+    normalizeUrl('https://twitter.com/OpenAI/status/12345?s=20&utm_source=abc'),
+    normalizeUrl('https://mobile.x.com/OpenAI/status/12345?s=20')
+  )
+  assert.equal(
+    normalizeUrl('https://youtu.be/dQw4w9WgXcQ?si=xyz&t=42'),
+    normalizeUrl('https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=42')
+  )
+
+  // 并发投喂触发 UNIQUE 约束时，捕获并转为 409 而非 500
+  const raceDb: KrDb = {
+    prepare(sql: string) {
+      return {
+        bind() {
+          return {
+            async first<T = unknown>(): Promise<T | null> {
+              if (sql.includes('INSERT INTO kr_queue')) {
+                throw new Error('UNIQUE constraint failed: kr_queue.user_id, kr_queue.normalized_url')
+              }
+              return null
+            },
+            async all<T = unknown>(): Promise<{ results?: T[] }> {
+              return { results: [] }
+            },
+            async run(): Promise<{ meta: { changes?: number } }> {
+              return { meta: { changes: 0 } }
+            }
+          }
+        }
+      }
+    }
+  }
+  const raceRes = await enqueueKrUrl(raceDb, 1, { url: 'https://example.com/race-dup' })
+  assert.equal(raceRes.ok, false)
+  if (!raceRes.ok) assert.equal(raceRes.status, 409)
+})
+
+test('getKrCardDetail chunks peer card queries when card has >100 linked peer cards (D1 100-param cap)', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  const cards: Record<string, unknown>[] = [{ id: 'hub-card', title: 'Hub Card' }]
+  const relations: Record<string, unknown>[] = []
+  for (let i = 1; i <= 125; i++) {
+    const peerId = `peer-${String(i).padStart(3, '0')}`
+    cards.push({ id: peerId, title: `Peer Card ${i}` })
+    relations.push({
+      relation_key: `hub-card|${peerId}|complement|0`,
+      source_card_id: 'hub-card',
+      target_card_id: peerId,
+      relation_type: 'complement',
+      summary: `Complement ${i}`
+    })
+  }
+
+  await pushKrSync(db, 1, { cards, relations })
+
+  // createSqliteD1 内部已对 bind(>100) 抛错；若未分片此处必报错
+  const detail = await getKrCardDetail(db, 1, 'hub-card')
+  assert.ok(detail)
+  assert.equal(detail.relations.length, 125)
+  assert.equal(detail.relations.every((r) => r.peer_card !== null), true)
+})
+
+test('KrReviewView.vue strictly omits reference_answer and rubric from DOM before reveal and disables rating buttons', async () => {
+  const sfcPath = resolve(import.meta.dirname, '../src/components/kr/KrReviewView.vue')
+  const source = readFileSync(sfcPath, 'utf8')
+  const { descriptor } = parseSfc(source, { filename: 'KrReviewView.vue' })
+  assert.ok(descriptor.template, 'KrReviewView.vue must have a <template>')
+
+  // 确认模板中不使用 CSS blur 遮罩参考答案
+  assert.doesNotMatch(source, /filter\s*:\s*blur/i)
+
+  const compiled = compileTemplate({
+    source: descriptor.template.content,
+    filename: 'KrReviewView.vue',
+    id: 'kr-review-test',
+    ssr: false,
+    compilerOptions: { mode: 'function' }
+  })
+  assert.equal(compiled.errors.length, 0)
+
+  const renderFn = new Function('Vue', compiled.code)(Vue) as Vue.RenderFunction
+
+  const sampleCard = {
+    quiz_id: 'quiz-mask-test',
+    card_id: 'card-1',
+    question: '为什么需要严格 DOM 遮罩？',
+    reference_answer: 'SECRET_REFERENCE_ANSWER_TEXT_9981',
+    rubric: ['SECRET_RUBRIC_POINT_ALPHA', 'SECRET_RUBRIC_POINT_BETA'],
+    attempts: 1,
+    last_rating: 'fuzzy',
+    next_review_at: '',
+    rating_updated_at: '',
+    created_at: '2026-12-24T00:00:00Z',
+    card_title: '测试知识卡',
+    card_one_liner: '一句话',
+    card_domains: ['安全'],
+    card_source_type: 'web',
+    is_due: true
+  }
+
+  async function renderWithState(revealed: boolean): Promise<Document> {
+    const app = Vue.createSSRApp({
+      render: renderFn,
+      components: {
+        'a-spin': { template: '<div />' },
+        'a-button': { template: '<button><slot /></button>' }
+      },
+      data() {
+        return {
+          filterMode: 'due',
+          items: [sampleCard],
+          stats: { total: 1, due: 1, missed: 0, fuzzy: 1, mastered: 0 },
+          currentIndex: 0,
+          revealed,
+          draftOpen: false,
+          draftText: '',
+          checkedRubric: {} as Record<number, boolean>,
+          loading: false,
+          loadError: false,
+          rating: false
+        }
+      },
+      computed: {
+        currentCard() {
+          return sampleCard
+        },
+        checkedRubricCount() {
+          return 0
+        }
+      },
+      methods: {
+        feynmanRatingLabel: () => '模糊',
+        setFilterMode: () => {},
+        fetchCards: () => {},
+        persistDraft: () => {},
+        revealAnswer: () => {},
+        toggleRubric: () => {},
+        submitRating: () => {},
+        stepCard: () => {}
+      }
+    })
+    const html = await renderToString(app)
+    return new JSDOM(html).window.document
+  }
+
+  // 展开前：DOM 中严禁出现参考答案与判分要点，且 3 个自评按钮全部 disabled
+  const hiddenDoc = await renderWithState(false)
+  const hiddenHtml = hiddenDoc.documentElement.outerHTML
+  assert.ok(!hiddenHtml.includes('SECRET_REFERENCE_ANSWER_TEXT_9981'))
+  assert.ok(!hiddenHtml.includes('SECRET_RUBRIC_POINT_ALPHA'))
+  assert.ok(!hiddenHtml.includes('SECRET_RUBRIC_POINT_BETA'))
+  const hiddenRateBtns = [...hiddenDoc.querySelectorAll('button.rate-btn')]
+  assert.equal(hiddenRateBtns.length, 3)
+  assert.equal(hiddenRateBtns.every((b) => b.hasAttribute('disabled')), true)
+
+  // 展开后：参考答案与判分要点复选框完整渲染，自评按钮启用
+  const revealedDoc = await renderWithState(true)
+  const revealedHtml = revealedDoc.documentElement.outerHTML
+  assert.ok(revealedHtml.includes('SECRET_REFERENCE_ANSWER_TEXT_9981'))
+  assert.ok(revealedHtml.includes('SECRET_RUBRIC_POINT_ALPHA'))
+  assert.ok(revealedHtml.includes('SECRET_RUBRIC_POINT_BETA'))
+  const revealedRateBtns = [...revealedDoc.querySelectorAll('button.rate-btn')]
+  assert.equal(revealedRateBtns.length, 3)
+  assert.equal(revealedRateBtns.every((b) => !b.hasAttribute('disabled')), true)
 })

@@ -325,28 +325,38 @@
           <div class="step-label">STEP 04 · 知识网络与费曼检验</div>
 
           <div v-if="detail.relations.length > 0" class="rel-mini-list">
-            <button
-              v-for="rel in detail.relations"
-              :key="rel.relation_key"
-              type="button"
-              class="rel-mini-row"
-              @click="openCard(rel.peer_card.id)"
-            >
-              <span
-                class="rel-type-pill"
-                :class="rel.relation_type === 'conflict' ? 'is-conflict' : 'is-rel'"
+            <template v-for="rel in detail.relations" :key="rel.relation_key">
+              <button
+                v-if="rel.peer_card"
+                type="button"
+                class="rel-mini-row"
+                @click="openCard(rel.peer_card.id)"
               >
-                {{
-                  rel.relation_type === 'conflict'
-                    ? `冲突 · ${verdictLabel(rel.verdict)}`
-                    : rel.relation_type === 'transfer'
-                      ? '跨域迁移'
-                      : '知识互补'
-                }}
-              </span>
-              <span class="rel-peer-title">{{ rel.peer_card.title }}</span>
-              <span v-if="rel.summary" class="rel-peer-summary">{{ rel.summary }}</span>
-            </button>
+                <span
+                  class="rel-type-pill"
+                  :class="rel.relation_type === 'conflict' ? 'is-conflict' : 'is-rel'"
+                >
+                  {{
+                    rel.relation_type === 'conflict'
+                      ? `冲突 · ${verdictLabel(rel.verdict)}`
+                      : rel.relation_type === 'transfer'
+                        ? '跨域迁移'
+                        : '知识互补'
+                  }}
+                </span>
+                <span class="rel-peer-title">{{ rel.peer_card.title }}</span>
+                <span v-if="rel.summary" class="rel-peer-summary">{{ rel.summary }}</span>
+              </button>
+              <div v-else class="rel-mini-row is-static">
+                <span class="rel-type-pill is-rel">
+                  {{ rel.transfer_domain ? `跨域迁移 → ${rel.transfer_domain}` : '跨域迁移' }}
+                </span>
+                <span v-if="rel.summary" class="rel-peer-title">{{ rel.summary }}</span>
+                <span v-if="rel.transfer_action" class="rel-peer-summary">
+                  迁移行动：{{ rel.transfer_action }}
+                </span>
+              </div>
+            </template>
           </div>
           <p v-else class="step-empty">暂无关联或冲突记录</p>
 
@@ -409,6 +419,8 @@ export default defineComponent({
       loadingDetail: false,
       detailError: '',
       detail: null as KrCardDetail | null,
+      activeCardId: '',
+      detailRequestSeq: 0,
       viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1024,
       daysOptions: [
         { value: '', label: '全部时间' },
@@ -439,7 +451,9 @@ export default defineComponent({
   },
   watch: {
     initialCardId(val: string) {
-      if (val) void this.openCard(val)
+      if (val && (val !== this.activeCardId || !this.drawerOpen)) {
+        void this.openCard(val)
+      }
     }
   },
   mounted() {
@@ -569,24 +583,35 @@ export default defineComponent({
       void this.fetchCards(true)
     },
     async openCard(cardId: string) {
+      const reqSeq = ++this.detailRequestSeq
+      this.activeCardId = cardId
       this.drawerOpen = true
       this.loadingDetail = true
       this.detailError = ''
-      this.$emit('select-card', cardId)
+      if (cardId !== this.initialCardId) {
+        this.$emit('select-card', cardId)
+      }
       try {
         const { data } = await axios.get<KrCardDetail>(
           `/api/kr/cards/${encodeURIComponent(cardId)}`
         )
+        if (reqSeq !== this.detailRequestSeq) return
         this.detail = data
       } catch (e) {
+        if (reqSeq !== this.detailRequestSeq) return
         this.detail = null
         this.detailError = getApiError(e, '加载知识卡详情失败')
       } finally {
-        this.loadingDetail = false
+        if (reqSeq === this.detailRequestSeq) {
+          this.loadingDetail = false
+        }
       }
     },
     closeDrawer() {
+      this.detailRequestSeq++
+      this.activeCardId = ''
       this.drawerOpen = false
+      this.loadingDetail = false
       this.$emit('select-card', '')
     }
   }
@@ -1250,6 +1275,14 @@ export default defineComponent({
 
   &:hover {
     background: var(--hover);
+  }
+
+  &.is-static {
+    cursor: default;
+
+    &:hover {
+      background: var(--raised);
+    }
   }
 }
 

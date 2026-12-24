@@ -45,7 +45,7 @@ export async function authenticateKrSync(
   request: Request,
   env: KrSyncAuthEnv
 ): Promise<KrSyncAuthResult | KrSyncAuthFailure> {
-  const configuredToken = typeof env.KR_SYNC_TOKEN === 'string' ? env.KR_SYNC_TOKEN : ''
+  const configuredToken = typeof env.KR_SYNC_TOKEN === 'string' ? env.KR_SYNC_TOKEN.trim() : ''
   if (configuredToken.length < MIN_KR_SYNC_TOKEN_LENGTH) {
     return {
       ok: false,

@@ -1,4 +1,5 @@
 import { json } from '../../../../lib/auth.ts'
+import { readJsonObject } from '../../../../lib/kr.ts'
 import { rateKrFeynmanCard } from '../../../../lib/krService.ts'
 
 export async function onRequestPost(context: HandlerContext): Promise<Response> {
@@ -10,12 +11,8 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
     // 保留原始参数
   }
 
-  let body: Record<string, unknown>
-  try {
-    body = await context.request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(context.request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const rating = typeof body.rating === 'string' ? body.rating : ''
   const result = await rateKrFeynmanCard(context.env.DB, userId, quizId, rating)

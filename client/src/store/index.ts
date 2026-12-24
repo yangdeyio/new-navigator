@@ -72,6 +72,25 @@ function currentHashPath(): string {
 // 排除登录/注册/改密接口自身的业务校验失败，避免输入错误密码把已登录用户踢出
 const IGNORE_401_URLS = ['/api/auth/login', '/api/auth/register', '/api/auth/password']
 
+function resetUserDataState(): void {
+  store.bookmarks = {}
+  store.bookmarksError = false
+  store.worklogs = []
+  store.worklogsLoaded = false
+  store.worklogsError = false
+  store.collections = []
+  store.collectionsLoaded = false
+  store.collectionsError = false
+  store.krOverview = null
+  store.loadingKrOverview = false
+  store.krOverviewLoaded = false
+  store.krOverviewError = false
+  store.krQueue = []
+  store.loadingKrQueue = false
+  store.krQueueLoaded = false
+  store.krCollectionCards = {}
+}
+
 axios.interceptors.response.use(
   (res) => res,
   (err) => {
@@ -79,6 +98,7 @@ axios.interceptors.response.use(
     const ignored = IGNORE_401_URLS.some((prefix) => reqUrl.startsWith(prefix))
     if (err.response && err.response.status === 401 && !ignored && !location.hash.startsWith('#/login')) {
       store.user = null
+      resetUserDataState()
       location.hash = `#/login?redirect=${encodeURIComponent(currentHashPath())}`
     }
     return Promise.reject(err)
@@ -101,11 +121,16 @@ export async function initAuth(): Promise<User | null> {
   if (store.ready) return store.user
   if (initPromise) return initPromise
   initPromise = (async () => {
+    const prevUserId = store.user?.id ?? null
     try {
       const { data } = await axios.get<{ user: User | null }>('/api/auth/me')
+      if (!data.user || (prevUserId !== null && data.user.id !== prevUserId)) {
+        resetUserDataState()
+      }
       store.user = data.user
     } catch {
       store.user = null
+      resetUserDataState()
     } finally {
       store.ready = true
     }
@@ -134,6 +159,7 @@ export async function loadBookmarks(): Promise<void> {
 
 export async function login(username: string, password: string): Promise<User | null> {
   const { data } = await axios.post<{ user: User }>('/api/auth/login', { username, password })
+  resetUserDataState()
   store.user = data.user
   store.ready = true
   kickOffInitialData()
@@ -142,6 +168,7 @@ export async function login(username: string, password: string): Promise<User | 
 
 export async function register(username: string, password: string): Promise<User | null> {
   const { data } = await axios.post<{ user: User }>('/api/auth/register', { username, password })
+  resetUserDataState()
   store.user = data.user
   store.ready = true
   kickOffInitialData()
@@ -157,20 +184,7 @@ export async function logout(): Promise<void> {
     await axios.post('/api/auth/logout')
   } finally {
     store.user = null
-    store.bookmarks = {}
-    store.worklogs = []
-    store.worklogsLoaded = false
-    store.worklogsError = false
-    store.collections = []
-    store.collectionsLoaded = false
-    store.collectionsError = false
-    store.bookmarksError = false
-    store.krOverview = null
-    store.krOverviewLoaded = false
-    store.krOverviewError = false
-    store.krQueue = []
-    store.krQueueLoaded = false
-    store.krCollectionCards = {}
+    resetUserDataState()
   }
 }
 

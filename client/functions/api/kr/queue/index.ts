@@ -1,4 +1,5 @@
 import { json } from '../../../lib/auth.ts'
+import { readJsonObject } from '../../../lib/kr.ts'
 import { enqueueKrUrl, listKrQueue } from '../../../lib/krService.ts'
 
 export async function onRequestGet(context: HandlerContext): Promise<Response> {
@@ -10,12 +11,8 @@ export async function onRequestGet(context: HandlerContext): Promise<Response> {
 
 export async function onRequestPost(context: HandlerContext): Promise<Response> {
   const userId = context.data.user.sub
-  let body: Record<string, unknown>
-  try {
-    body = await context.request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(context.request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const result = await enqueueKrUrl(context.env.DB, userId, {
     url: body.url,

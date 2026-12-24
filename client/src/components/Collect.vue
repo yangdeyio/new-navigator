@@ -127,7 +127,16 @@
               查看反刍卡
             </button>
             <button
-              v-else-if="krQueueFor(item) && krQueueFor(item)!.status !== 'failed'"
+              v-else-if="krQueueFor(item) && krQueueFor(item)!.status === 'failed'"
+              type="button"
+              class="op-text op-warn"
+              :disabled="ruminatingIds[item.id]"
+              @click="retryRuminate(item, krQueueFor(item)!)"
+            >
+              {{ ruminatingIds[item.id] ? '重试中…' : '重试反刍' }}
+            </button>
+            <button
+              v-else-if="krQueueFor(item)"
               type="button"
               class="op-text"
               @click="goToRuminateQueue"
@@ -210,7 +219,8 @@ import {
   addBookmark,
   fetchPageMeta,
   loadKrQueue,
-  enqueueKrItem
+  enqueueKrItem,
+  retryKrQueueItem
 } from '../store'
 import { relativeTime } from '../utils/format'
 import { getApiError } from '../utils/api'
@@ -427,6 +437,17 @@ export default defineComponent({
     },
     goToRuminateQueue() {
       this.$router.push({ path: '/ruminate', query: { tab: 'queue' } })
+    },
+    async retryRuminate(item: Collection, queueItem: KrQueueItem) {
+      this.ruminatingIds[item.id] = true
+      try {
+        await retryKrQueueItem(queueItem.id)
+        message.success('已重新放入反刍队列，等待 Mac 引擎处理')
+      } catch (e) {
+        message.error(getApiError(e, '重试反刍失败'))
+      } finally {
+        this.ruminatingIds[item.id] = false
+      }
     },
     async sendToRuminate(item: Collection) {
       this.ruminatingIds[item.id] = true
@@ -747,6 +768,16 @@ export default defineComponent({
     &:hover {
       background: var(--accent-soft);
       color: var(--accent-ink);
+    }
+  }
+
+  &.op-warn {
+    color: var(--warning);
+    font-weight: 500;
+
+    &:hover {
+      background: var(--warning-bg);
+      color: var(--warning);
     }
   }
 

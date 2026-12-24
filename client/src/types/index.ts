@@ -149,7 +149,7 @@ export interface KrCardRelation {
   verdict: KrVerdict
   verdict_updated_at: string
   created_at: string
-  peer_card: KrCard
+  peer_card: KrCard | null
 }
 
 export interface KrFeynmanItem {
@@ -205,7 +205,7 @@ export interface KrConflictPair {
   verdict_updated_at: string
   created_at: string
   source_card: KrCard
-  target_card: KrCard
+  target_card: KrCard | null
 }
 
 export interface KrConflictsResponse {

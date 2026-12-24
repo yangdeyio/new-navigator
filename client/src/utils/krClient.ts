@@ -38,18 +38,38 @@ export function normalizeUrlClient(raw: string): string {
   if (!safe) return ''
   const parsed = new URL(safe)
   const protocol = parsed.protocol.toLowerCase()
-  const hostname = parsed.hostname.toLowerCase()
+  let hostname = parsed.hostname.toLowerCase()
   const port =
     (protocol === 'http:' && parsed.port === '80') || (protocol === 'https:' && parsed.port === '443')
       ? ''
       : parsed.port
-  const pathname = parsed.pathname.replace(/\/+$/, '') || '/'
+  let pathname = parsed.pathname.replace(/\/+$/, '') || '/'
   const kept: [string, string][] = []
   parsed.searchParams.forEach((v, k) => {
     const lk = k.toLowerCase()
     if (lk.startsWith('utm_') || TRACKING_PARAMS.has(lk)) return
     kept.push([k, v])
   })
+  if (
+    hostname === 'twitter.com' ||
+    hostname === 'www.twitter.com' ||
+    hostname === 'mobile.twitter.com' ||
+    hostname === 'mobile.x.com' ||
+    hostname === 'www.x.com'
+  ) {
+    hostname = 'x.com'
+  } else if (hostname === 'youtu.be') {
+    const videoId = pathname.slice(1).split('/')[0]
+    if (videoId) {
+      hostname = 'www.youtube.com'
+      pathname = '/watch'
+      if (!kept.some(([k]) => k === 'v')) {
+        kept.push(['v', videoId])
+      }
+    }
+  } else if (hostname === 'youtube.com' || hostname === 'm.youtube.com') {
+    hostname = 'www.youtube.com'
+  }
   kept.sort(([a, av], [b, bv]) => (a === b ? av.localeCompare(bv) : a.localeCompare(b)))
   const search = kept.length > 0 ? `?${new URLSearchParams(kept).toString()}` : ''
   const hostPart = port ? `${hostname}:${port}` : hostname

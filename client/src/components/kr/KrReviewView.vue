@@ -194,14 +194,15 @@
 import { defineComponent } from 'vue'
 import axios from 'axios'
 import { message } from 'ant-design-vue'
+import { store } from '../../store'
 import { getApiError } from '../../utils/api'
 import { feynmanRatingLabel } from '../../utils/krClient'
 import type { KrFeynmanRating, KrReviewCard, KrReviewStats } from '../../types'
 
 type ReviewFilter = 'due' | 'missed' | 'all'
 
-function draftStorageKey(quizId: string): string {
-  return `kr-feynman-draft:${quizId}`
+function draftStorageKey(userId: number | string | undefined, quizId: string): string {
+  return `kr-feynman-draft:${userId ?? 'anon'}:${quizId}`
 }
 
 export default defineComponent({
@@ -254,18 +255,20 @@ export default defineComponent({
         return
       }
       try {
-        this.draftText = localStorage.getItem(draftStorageKey(this.currentCard.quiz_id)) || ''
+        this.draftText =
+          localStorage.getItem(draftStorageKey(store.user?.id, this.currentCard.quiz_id)) || ''
       } catch {
         this.draftText = ''
       }
     },
     persistDraft() {
       if (!this.currentCard) return
+      const key = draftStorageKey(store.user?.id, this.currentCard.quiz_id)
       try {
         if (this.draftText) {
-          localStorage.setItem(draftStorageKey(this.currentCard.quiz_id), this.draftText)
+          localStorage.setItem(key, this.draftText)
         } else {
-          localStorage.removeItem(draftStorageKey(this.currentCard.quiz_id))
+          localStorage.removeItem(key)
         }
       } catch {
         /* 忽略隐私模式存储限制 */
@@ -291,8 +294,10 @@ export default defineComponent({
       if (inInput || e.metaKey || e.ctrlKey || e.altKey) return
 
       if (e.code === 'Space') {
-        e.preventDefault()
-        if (!this.revealed) this.revealAnswer()
+        if (!this.revealed) {
+          e.preventDefault()
+          this.revealAnswer()
+        }
         return
       }
       if (!this.revealed) return
@@ -335,7 +340,7 @@ export default defineComponent({
       try {
         await axios.post(`/api/kr/review/${encodeURIComponent(ratedId)}/rate`, { rating })
         try {
-          localStorage.removeItem(draftStorageKey(ratedId))
+          localStorage.removeItem(draftStorageKey(store.user?.id, ratedId))
         } catch {
           /* ignore */
         }

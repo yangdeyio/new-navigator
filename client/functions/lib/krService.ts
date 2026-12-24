@@ -427,10 +427,11 @@ export async function pushKrSync(
     const targetCardId = asString(raw.target_card_id).trim()
     const relationTypeRaw = asString(raw.relation_type).trim() as KrRelationType
     if (!KR_RELATION_TYPES.has(relationTypeRaw)) continue
+    if (!sourceCardId) continue
+    // transfer（跨域迁移）允许 target_card_id 为空字符串；conflict / complement 必须有双端卡 ID
+    if (relationTypeRaw !== 'transfer' && !targetCardId) continue
     const relationKey =
-      asString(raw.relation_key).trim() ||
-      (sourceCardId && targetCardId ? `${sourceCardId}|${targetCardId}|${relationTypeRaw}` : '')
-    if (!relationKey || !sourceCardId || !targetCardId) continue
+      asString(raw.relation_key).trim() || `${sourceCardId}|${targetCardId}|${relationTypeRaw}|0`
 
     const conflictTypeRaw = asString(raw.conflict_type).trim() as KrConflictType
     const conflictType: KrConflictType = KR_CONFLICT_TYPES.has(conflictTypeRaw) ? conflictTypeRaw : ''
@@ -440,7 +441,8 @@ export async function pushKrSync(
       : 'pending'
     const incomingVerdictUpdatedAt = asString(raw.verdict_updated_at).trim()
 
-    // LWW（按解析后的 UTC 时间戳比对）：若云端已有更新的 verdict_updated_at，保留云端裁决
+    // LWW（按解析后的 UTC 时间戳严格大于才允许覆写，与 Track A 对称）：
+    // 若云端已有 verdict_updated_at 且入站时间戳不严格晚于云端（含相等或为空），保留云端裁决
     const existing = await db
       .prepare('SELECT verdict, verdict_updated_at FROM kr_relations WHERE user_id = ? AND relation_key = ?')
       .bind(userId, relationKey)
@@ -451,7 +453,7 @@ export async function pushKrSync(
     if (
       existing &&
       existing.verdict_updated_at &&
-      isTimestampNewer(existing.verdict_updated_at, incomingVerdictUpdatedAt)
+      !isTimestampNewer(incomingVerdictUpdatedAt, existing.verdict_updated_at)
     ) {
       finalVerdict = existing.verdict
       finalVerdictUpdatedAt = existing.verdict_updated_at
@@ -517,7 +519,8 @@ export async function pushKrSync(
     const incomingNextReviewAt = asString(raw.next_review_at).trim()
     const incomingRatingUpdatedAt = asString(raw.rating_updated_at).trim()
 
-    // LWW（按解析后的 UTC 时间戳比对）：若云端已有更新的 rating_updated_at，保留云端复习进度
+    // LWW（按解析后的 UTC 时间戳严格大于才允许覆写，与 Track A 对称）：
+    // 若云端已有 rating_updated_at 且入站时间戳不严格晚于云端（含相等或为空），保留云端复习进度
     const existing = await db
       .prepare(
         `SELECT attempts, last_rating, next_review_at, rating_updated_at
@@ -540,7 +543,7 @@ export async function pushKrSync(
     if (
       existing &&
       existing.rating_updated_at &&
-      isTimestampNewer(existing.rating_updated_at, incomingRatingUpdatedAt)
+      !isTimestampNewer(incomingRatingUpdatedAt, existing.rating_updated_at)
     ) {
       finalAttempts = existing.attempts
       finalRating = existing.last_rating
@@ -599,7 +602,8 @@ export async function pushKrSync(
     const cardId = asString(raw.card_id).trim()
     const title = asString(raw.title).trim()
     const userNote = asString(raw.user_note).trim()
-    const updatedAt = asString(raw.updated_at).trim() || serverTime
+    const rawUpdatedAt = asString(raw.updated_at).trim()
+    const updatedAt = rawUpdatedAt || serverTime
     const incomingCollectionId = parseOptionalCollectionId(raw.collection_id)
 
     let existing: KrQueueRow | null = null
@@ -619,6 +623,16 @@ export async function pushKrSync(
     let effectiveCollectionId: number | null = existing?.collection_id ?? null
 
     if (existing) {
+      // 防旧时间戳覆盖云端较新状态（例如旧的 failed 覆盖 Web 端刚刚重试的 queued）
+      const isStaleUpdate =
+        Boolean(existing.updated_at) &&
+        (rawUpdatedAt
+          ? !isTimestampNewer(rawUpdatedAt, existing.updated_at)
+          : isTimestampNewer(existing.updated_at, serverTime))
+      if (isStaleUpdate) {
+        continue
+      }
+
       if (!effectiveCollectionId && incomingCollectionId) {
         const ownedCol = await db
           .prepare('SELECT id FROM collections WHERE id = ? AND user_id = ?')
@@ -995,20 +1009,25 @@ export async function getKrCardDetail(db: KrDb, userId: number | string, cardId:
   const relRows = relRes.results || []
   const peerIds = new Set<string>()
   for (const r of relRows) {
-    if (r.source_card_id !== cardId) peerIds.add(r.source_card_id)
-    if (r.target_card_id !== cardId) peerIds.add(r.target_card_id)
+    if (r.source_card_id && r.source_card_id !== cardId) peerIds.add(r.source_card_id)
+    if (r.target_card_id && r.target_card_id !== cardId) peerIds.add(r.target_card_id)
   }
 
+  // Cloudflare D1 单条 SQL 绑定参数硬上限为 100，按每批 <= 90 分片查询（1 个 user_id + 最多 90 个 id）
+  const PEER_CHUNK_SIZE = 90
   const peerMap = new Map<string, KrCardDto>()
   if (peerIds.size > 0) {
     const ids = [...peerIds]
-    const placeholders = ids.map(() => '?').join(',')
-    const peers = await db
-      .prepare(`SELECT * FROM kr_cards WHERE user_id = ? AND id IN (${placeholders})`)
-      .bind(userId, ...ids)
-      .all<KrCardDbRow>()
-    for (const p of peers.results || []) {
-      peerMap.set(p.id, mapCardRow(p))
+    for (let i = 0; i < ids.length; i += PEER_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + PEER_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(',')
+      const peers = await db
+        .prepare(`SELECT * FROM kr_cards WHERE user_id = ? AND id IN (${placeholders})`)
+        .bind(userId, ...chunk)
+        .all<KrCardDbRow>()
+      for (const p of peers.results || []) {
+        peerMap.set(p.id, mapCardRow(p))
+      }
     }
   }
 
@@ -1023,8 +1042,9 @@ export async function getKrCardDetail(db: KrDb, userId: number | string, cardId:
   const relations = relRows
     .map((r) => {
       const peerId = r.source_card_id === cardId ? r.target_card_id : r.source_card_id
-      const peerCard = peerMap.get(peerId) || null
-      if (!peerCard) return null
+      const peerCard = peerId ? peerMap.get(peerId) || null : null
+      // transfer 允许 target_card_id 为空（此时 peer_card 为 null）；其他关系必须两端卡片均存在
+      if (!peerCard && !(r.relation_type === 'transfer' && !peerId)) return null
       return {
         relation_key: r.relation_key,
         source_card_id: r.source_card_id,
@@ -1093,8 +1113,11 @@ export async function listKrConflictsAndRelations(
   const allValid = (relRes.results || [])
     .map((r) => {
       const sourceCard = cardMap.get(r.source_card_id)
-      const targetCard = cardMap.get(r.target_card_id)
-      if (!sourceCard || !targetCard) return null
+      if (!sourceCard) return null
+      const targetCard = r.target_card_id ? cardMap.get(r.target_card_id) || null : null
+      // conflict / complement 严格要求两端卡片均存在；transfer 允许 target_card_id === ''（target_card 为 null）
+      if (r.relation_type !== 'transfer' && !targetCard) return null
+      if (r.relation_type === 'transfer' && r.target_card_id && !targetCard) return null
       return {
         relation_key: r.relation_key,
         source_card_id: r.source_card_id,
@@ -1421,18 +1444,38 @@ export async function enqueueKrUrl(
     }
   }
 
-  const inserted = await db
-    .prepare(
-      `INSERT INTO kr_queue (
-         user_id, url, normalized_url, source_type, user_note, title,
-         status, error_message, retries, card_id, collection_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'queued', '', 0, '', ?, ?, ?)
-       RETURNING *`
-    )
-    .bind(userId, safeUrl, normalizedUrl, sourceType, note, title, collectionId, nowIso, nowIso)
-    .first<KrQueueRow>()
+  try {
+    const inserted = await db
+      .prepare(
+        `INSERT INTO kr_queue (
+           user_id, url, normalized_url, source_type, user_note, title,
+           status, error_message, retries, card_id, collection_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'queued', '', 0, '', ?, ?, ?)
+         RETURNING *`
+      )
+      .bind(userId, safeUrl, normalizedUrl, sourceType, note, title, collectionId, nowIso, nowIso)
+      .first<KrQueueRow>()
 
-  return { ok: true, item: inserted! }
+    return { ok: true, item: inserted! }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(msg)) {
+      const raceExisting = await db
+        .prepare('SELECT * FROM kr_queue WHERE user_id = ? AND normalized_url = ?')
+        .bind(userId, normalizedUrl)
+        .first<KrQueueRow>()
+      return {
+        ok: false,
+        status: 409,
+        error: raceExisting?.card_id ? '该链接已反刍入库' : '该链接已在反刍队列中',
+        card_id: raceExisting?.card_id || '',
+        queue_id: raceExisting?.id,
+        queue_status: raceExisting?.status,
+        existing: raceExisting || undefined
+      }
+    }
+    throw err
+  }
 }
 
 export async function retryKrQueueItem(

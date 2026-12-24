@@ -89,9 +89,20 @@ export function isValidHttpUrl(raw: unknown): boolean {
   return Boolean(sanitizeHttpUrl(raw))
 }
 
+export async function readJsonObject(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = await request.json()
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
 /**
  * URL 规范化（用于去重）：
  * - 小写协议与主机名、去掉默认端口、移除 hash
+ * - 对齐 twitter.com / mobile.x.com -> x.com，以及 youtu.be/<id> / m.youtube.com -> www.youtube.com
  * - 剔除常见追踪参数（utm_*、spm、vd_source 等）并按参数名排序
  * - 去除非根路径末尾斜杠
  */
@@ -100,12 +111,12 @@ export function normalizeUrl(raw: string): string {
   if (!safe) return ''
   const parsed = new URL(safe)
   const protocol = parsed.protocol.toLowerCase()
-  const hostname = parsed.hostname.toLowerCase()
+  let hostname = parsed.hostname.toLowerCase()
   const port =
     (protocol === 'http:' && parsed.port === '80') || (protocol === 'https:' && parsed.port === '443')
       ? ''
       : parsed.port
-  const pathname = parsed.pathname.replace(/\/+$/, '') || '/'
+  let pathname = parsed.pathname.replace(/\/+$/, '') || '/'
 
   const keptParams: [string, string][] = []
   parsed.searchParams.forEach((value, key) => {
@@ -113,6 +124,29 @@ export function normalizeUrl(raw: string): string {
     if (lowerKey.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(lowerKey)) return
     keptParams.push([key, value])
   })
+
+  // 平台主域名规范化：twitter.com -> x.com；youtu.be/<id> -> www.youtube.com/watch?v=<id>
+  if (
+    hostname === 'twitter.com' ||
+    hostname === 'www.twitter.com' ||
+    hostname === 'mobile.twitter.com' ||
+    hostname === 'mobile.x.com' ||
+    hostname === 'www.x.com'
+  ) {
+    hostname = 'x.com'
+  } else if (hostname === 'youtu.be') {
+    const videoId = pathname.slice(1).split('/')[0]
+    if (videoId) {
+      hostname = 'www.youtube.com'
+      pathname = '/watch'
+      if (!keptParams.some(([k]) => k === 'v')) {
+        keptParams.push(['v', videoId])
+      }
+    }
+  } else if (hostname === 'youtube.com' || hostname === 'm.youtube.com') {
+    hostname = 'www.youtube.com'
+  }
+
   keptParams.sort(([a, av], [b, bv]) => (a === b ? av.localeCompare(bv) : a.localeCompare(b)))
 
   const search = keptParams.length > 0 ? `?${new URLSearchParams(keptParams).toString()}` : ''
