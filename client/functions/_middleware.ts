@@ -1,4 +1,5 @@
 import { getSessionToken, verifyJwt, json } from './lib/auth.ts'
+import { authenticateKrSync } from './lib/krAuth.ts'
 
 const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/auth/register', '/api/auth/config'])
 
@@ -8,8 +9,17 @@ export const onRequest = async (context: MiddlewareContext): Promise<Response> =
 
   if (!pathname.startsWith('/api/')) return context.next()
 
-  if (!env.JWT_SECRET) return json({ error: 'server misconfigured: JWT_SECRET missing' }, 500)
   if (!env.DB) return json({ error: 'server misconfigured: D1 binding missing' }, 500)
+
+  // /api/kr/sync/* 走独立 Bearer Token 鉴权，不依赖浏览器 session Cookie
+  if (pathname.startsWith('/api/kr/sync/')) {
+    const auth = await authenticateKrSync(request, env)
+    if (!auth.ok) return auth.response
+    context.data.user = auth.user
+    return context.next()
+  }
+
+  if (!env.JWT_SECRET) return json({ error: 'server misconfigured: JWT_SECRET missing' }, 500)
 
   if (PUBLIC_PATHS.has(pathname)) return context.next()
 

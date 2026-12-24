@@ -173,6 +173,42 @@ export default defineComponent({
           run: () => this.$router.push('/worklog')
         },
         {
+          key: 'nav-ruminate',
+          kind: 'action',
+          badge: '刍',
+          title: '前往知识反刍',
+          subtitle: '检索知识卡、裁决冲突、费曼自测与投喂队列',
+          tag: '页面',
+          run: () => this.$router.push('/ruminate')
+        },
+        {
+          key: 'nav-ruminate-review',
+          kind: 'action',
+          badge: '测',
+          title: '知识反刍 · 费曼自测',
+          subtitle: '间隔重复抽卡与遮罩自测',
+          tag: '反刍',
+          run: () => this.$router.push({ path: '/ruminate', query: { tab: 'review' } })
+        },
+        {
+          key: 'nav-ruminate-conflicts',
+          kind: 'action',
+          badge: '辨',
+          title: '知识反刍 · 冲突裁决',
+          subtitle: '新旧卡片逐行对照与共存/替代裁决',
+          tag: '反刍',
+          run: () => this.$router.push({ path: '/ruminate', query: { tab: 'conflicts' } })
+        },
+        {
+          key: 'nav-ruminate-queue',
+          kind: 'action',
+          badge: '喂',
+          title: '知识反刍 · 投喂队列',
+          subtitle: '提交文章/视频链接并查看 Mac 引擎处理状态',
+          tag: '反刍',
+          run: () => this.$router.push({ path: '/ruminate', query: { tab: 'queue' } })
+        },
+        {
           key: 'act-theme',
           kind: 'action',
           badge: '色',

@@ -5,6 +5,9 @@ interface Env {
   JWT_SECRET: string
   ALLOW_REGISTER?: string
   TURNSTILE_SECRET_KEY?: string
+  KR_SYNC_TOKEN?: string
+  KR_SYNC_USER_ID?: string
+  KR_SYNC_USERNAME?: string
 }
 
 // JWT payload（lib/auth.ts 的 signJwt 写入 sub/username/tv，exp/iat 由签名时附加）

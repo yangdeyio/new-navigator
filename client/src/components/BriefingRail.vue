@@ -21,6 +21,43 @@
       </div>
     </div>
 
+    <!-- 知识反刍轻量简报 -->
+    <div>
+      <div class="rail-head">
+        <span class="rail-title">知识反刍</span>
+        <router-link class="rail-link" to="/ruminate">进入知识库</router-link>
+      </div>
+      <div v-if="store.loadingKrOverview && !store.krOverviewLoaded" class="sk-list" aria-busy="true">
+        <span class="sk-row" />
+      </div>
+      <div v-else-if="store.krOverviewError && !store.krOverview" class="rail-error" role="alert">
+        <span>反刍状态加载失败</span>
+        <button type="button" class="rail-retry" @click="retryKrOverview">重试</button>
+      </div>
+      <div v-else class="kr-strip">
+        <router-link
+          class="kr-cell"
+          :to="{ path: '/ruminate', query: { tab: 'review' } }"
+        >
+          <span class="kr-cell-label">待复习费曼</span>
+          <span class="kr-cell-val num" :class="{ accent: (store.krOverview?.due_feynman || 0) > 0 }">
+            {{ store.krOverview?.due_feynman ?? 0 }}
+          </span>
+          <span class="kr-cell-action">去自测 →</span>
+        </router-link>
+        <router-link
+          class="kr-cell"
+          :to="{ path: '/ruminate', query: { tab: 'conflicts' } }"
+        >
+          <span class="kr-cell-label">活跃冲突</span>
+          <span class="kr-cell-val num" :class="{ warn: (store.krOverview?.active_conflicts || 0) > 0 }">
+            {{ store.krOverview?.active_conflicts ?? 0 }}
+          </span>
+          <span class="kr-cell-action">去裁决 →</span>
+        </router-link>
+      </div>
+    </div>
+
     <!-- 进行中的日志（严格只展示未完成项，口径与上方待办数一致 UI-07） -->
     <div>
       <div class="rail-head">
@@ -88,7 +125,7 @@
 <script lang="ts">
 import { defineComponent } from 'vue'
 import { message } from 'ant-design-vue'
-import { store, toggleWorklog, loadWorklogs, loadCollections } from '../store'
+import { store, toggleWorklog, loadWorklogs, loadCollections, loadKrOverview } from '../store'
 import { relativeTime } from '../utils/format'
 import { getApiError } from '../utils/api'
 import { getBriefingPreview } from '../utils/uiHelpers'
@@ -138,6 +175,13 @@ export default defineComponent({
         await loadCollections()
       } catch {
         message.error('收藏加载失败')
+      }
+    },
+    async retryKrOverview() {
+      try {
+        await loadKrOverview()
+      } catch {
+        message.error('知识反刍概览加载失败')
       }
     }
   }
@@ -365,5 +409,53 @@ export default defineComponent({
 .pill-warn {
   background: var(--warning-bg);
   color: var(--warning);
+}
+
+.kr-strip {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.kr-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  text-decoration: none;
+  transition: background 0.14s, border-color 0.14s;
+
+  &:hover {
+    background: var(--hover);
+    border-color: var(--control);
+  }
+}
+
+.kr-cell-label {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.kr-cell-val {
+  font-size: 20px;
+  font-weight: 500;
+  color: var(--text-1);
+
+  &.accent {
+    color: var(--accent-ink);
+  }
+
+  &.warn {
+    color: var(--warning);
+  }
+}
+
+.kr-cell-action {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--accent-ink);
 }
 </style>

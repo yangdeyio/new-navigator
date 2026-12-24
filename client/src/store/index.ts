@@ -6,6 +6,8 @@ import type {
   BookmarkGroups,
   BookmarkImportItem,
   Collection,
+  KrOverview,
+  KrQueueItem,
   PageMeta,
   User,
   Worklog
@@ -27,6 +29,14 @@ interface StoreState {
   loadingCollections: boolean
   collectionsLoaded: boolean
   collectionsError: boolean
+  krOverview: KrOverview | null
+  loadingKrOverview: boolean
+  krOverviewLoaded: boolean
+  krOverviewError: boolean
+  krQueue: KrQueueItem[]
+  loadingKrQueue: boolean
+  krQueueLoaded: boolean
+  krCollectionCards: Record<number, string>
 }
 
 export const store = reactive<StoreState>({
@@ -43,7 +53,15 @@ export const store = reactive<StoreState>({
   collections: [],
   loadingCollections: false,
   collectionsLoaded: false,
-  collectionsError: false
+  collectionsError: false,
+  krOverview: null,
+  loadingKrOverview: false,
+  krOverviewLoaded: false,
+  krOverviewError: false,
+  krQueue: [],
+  loadingKrQueue: false,
+  krQueueLoaded: false,
+  krCollectionCards: {}
 })
 
 // 从 hash 路由（形如 #/collect?x=1）中解析出当前路径，供 401 跳转时携带 redirect
@@ -54,6 +72,25 @@ function currentHashPath(): string {
 // 排除登录/注册/改密接口自身的业务校验失败，避免输入错误密码把已登录用户踢出
 const IGNORE_401_URLS = ['/api/auth/login', '/api/auth/register', '/api/auth/password']
 
+function resetUserDataState(): void {
+  store.bookmarks = {}
+  store.bookmarksError = false
+  store.worklogs = []
+  store.worklogsLoaded = false
+  store.worklogsError = false
+  store.collections = []
+  store.collectionsLoaded = false
+  store.collectionsError = false
+  store.krOverview = null
+  store.loadingKrOverview = false
+  store.krOverviewLoaded = false
+  store.krOverviewError = false
+  store.krQueue = []
+  store.loadingKrQueue = false
+  store.krQueueLoaded = false
+  store.krCollectionCards = {}
+}
+
 axios.interceptors.response.use(
   (res) => res,
   (err) => {
@@ -61,6 +98,7 @@ axios.interceptors.response.use(
     const ignored = IGNORE_401_URLS.some((prefix) => reqUrl.startsWith(prefix))
     if (err.response && err.response.status === 401 && !ignored && !location.hash.startsWith('#/login')) {
       store.user = null
+      resetUserDataState()
       location.hash = `#/login?redirect=${encodeURIComponent(currentHashPath())}`
     }
     return Promise.reject(err)
@@ -72,7 +110,8 @@ function kickOffInitialData(): void {
   store.loadingBookmarks = true
   store.loadingWorklogs = true
   store.loadingCollections = true
-  void Promise.allSettled([loadBookmarks(), loadWorklogs(), loadCollections()])
+  store.loadingKrOverview = true
+  void Promise.allSettled([loadBookmarks(), loadWorklogs(), loadCollections(), loadKrOverview()])
 }
 
 // 并发调用 initAuth 时复用同一请求，避免重复打 /api/auth/me
@@ -82,11 +121,16 @@ export async function initAuth(): Promise<User | null> {
   if (store.ready) return store.user
   if (initPromise) return initPromise
   initPromise = (async () => {
+    const prevUserId = store.user?.id ?? null
     try {
       const { data } = await axios.get<{ user: User | null }>('/api/auth/me')
+      if (!data.user || (prevUserId !== null && data.user.id !== prevUserId)) {
+        resetUserDataState()
+      }
       store.user = data.user
     } catch {
       store.user = null
+      resetUserDataState()
     } finally {
       store.ready = true
     }
@@ -115,6 +159,7 @@ export async function loadBookmarks(): Promise<void> {
 
 export async function login(username: string, password: string): Promise<User | null> {
   const { data } = await axios.post<{ user: User }>('/api/auth/login', { username, password })
+  resetUserDataState()
   store.user = data.user
   store.ready = true
   kickOffInitialData()
@@ -123,6 +168,7 @@ export async function login(username: string, password: string): Promise<User | 
 
 export async function register(username: string, password: string): Promise<User | null> {
   const { data } = await axios.post<{ user: User }>('/api/auth/register', { username, password })
+  resetUserDataState()
   store.user = data.user
   store.ready = true
   kickOffInitialData()
@@ -138,14 +184,7 @@ export async function logout(): Promise<void> {
     await axios.post('/api/auth/logout')
   } finally {
     store.user = null
-    store.bookmarks = {}
-    store.worklogs = []
-    store.worklogsLoaded = false
-    store.worklogsError = false
-    store.collections = []
-    store.collectionsLoaded = false
-    store.collectionsError = false
-    store.bookmarksError = false
+    resetUserDataState()
   }
 }
 
@@ -358,4 +397,62 @@ export async function removeCollection(id: number): Promise<void> {
   await axios.delete(`/api/collections/${id}`)
   const idx = store.collections.findIndex((item) => item.id === id)
   if (idx !== -1) store.collections.splice(idx, 1)
+}
+
+export async function loadKrOverview(): Promise<KrOverview> {
+  store.loadingKrOverview = true
+  store.krOverviewError = false
+  try {
+    const { data } = await axios.get<KrOverview>('/api/kr/overview')
+    store.krOverview = data
+    store.krOverviewLoaded = true
+    return data
+  } catch (e) {
+    store.krOverviewError = true
+    throw e
+  } finally {
+    store.loadingKrOverview = false
+  }
+}
+
+export async function loadKrQueue(): Promise<KrQueueItem[]> {
+  store.loadingKrQueue = true
+  try {
+    const { data } = await axios.get<{ items: KrQueueItem[] }>('/api/kr/queue')
+    store.krQueue = data.items || []
+    store.krQueueLoaded = true
+    for (const item of store.krQueue) {
+      if (item.collection_id && item.card_id) {
+        store.krCollectionCards[item.collection_id] = item.card_id
+      }
+    }
+    return store.krQueue
+  } finally {
+    store.loadingKrQueue = false
+  }
+}
+
+export interface KrEnqueueInput {
+  url: string
+  note?: string
+  title?: string
+  collection_id?: number
+}
+
+export async function enqueueKrItem(input: KrEnqueueInput): Promise<KrQueueItem> {
+  const { data } = await axios.post<{ item: KrQueueItem }>('/api/kr/queue', input)
+  store.krQueue.unshift(data.item)
+  if (data.item.collection_id && data.item.card_id) {
+    store.krCollectionCards[data.item.collection_id] = data.item.card_id
+  }
+  void loadKrOverview().catch(() => {})
+  return data.item
+}
+
+export async function retryKrQueueItem(id: number): Promise<KrQueueItem> {
+  const { data } = await axios.post<{ item: KrQueueItem }>(`/api/kr/queue/${id}/retry`)
+  const idx = store.krQueue.findIndex((item) => item.id === id)
+  if (idx !== -1) store.krQueue[idx] = data.item
+  void loadKrOverview().catch(() => {})
+  return data.item
 }
