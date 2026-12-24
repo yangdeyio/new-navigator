@@ -118,6 +118,31 @@
             </div>
           </div>
           <div class="row-ops">
+            <button
+              v-if="krCardIdFor(item)"
+              type="button"
+              class="op-text op-accent"
+              @click="viewRuminateCard(krCardIdFor(item))"
+            >
+              查看反刍卡
+            </button>
+            <button
+              v-else-if="krQueueFor(item) && krQueueFor(item)!.status !== 'failed'"
+              type="button"
+              class="op-text"
+              @click="goToRuminateQueue"
+            >
+              反刍排队中
+            </button>
+            <button
+              v-else
+              type="button"
+              class="op-text op-accent"
+              :disabled="ruminatingIds[item.id]"
+              @click="sendToRuminate(item)"
+            >
+              {{ ruminatingIds[item.id] ? '提交中…' : '送去反刍' }}
+            </button>
             <button type="button" class="op-text" @click="toggle(item)">
               {{ item.is_read ? '标未读' : '标已读' }}
             </button>
@@ -183,11 +208,14 @@ import {
   toggleCollection,
   removeCollection,
   addBookmark,
-  fetchPageMeta
+  fetchPageMeta,
+  loadKrQueue,
+  enqueueKrItem
 } from '../store'
 import { relativeTime } from '../utils/format'
 import { getApiError } from '../utils/api'
-import type { Collection } from '../types'
+import { normalizeUrlClient } from '../utils/krClient'
+import type { Collection, KrQueueItem } from '../types'
 
 type FilterKey = 'all' | 'unread' | 'read'
 
@@ -210,7 +238,8 @@ export default defineComponent({
       editTitle: '',
       editHref: '',
       editNote: '',
-      editError: ''
+      editError: '',
+      ruminatingIds: {} as Record<number, boolean>
     }
   },
   computed: {
@@ -252,6 +281,9 @@ export default defineComponent({
   },
   mounted() {
     if (!store.collectionsLoaded && !store.loadingCollections) this.load()
+    if (!store.krQueueLoaded && !store.loadingKrQueue) {
+      void loadKrQueue().catch(() => {})
+    }
   },
   methods: {
     relativeTime,
@@ -376,6 +408,54 @@ export default defineComponent({
         message.success('已添加到书签导航')
       } catch (e) {
         message.error(getApiError(e, '转存失败'))
+      }
+    },
+    krQueueFor(item: Collection): KrQueueItem | undefined {
+      const byCol = store.krQueue.find((q) => q.collection_id === item.id)
+      if (byCol) return byCol
+      const norm = normalizeUrlClient(item.href)
+      if (!norm) return undefined
+      return store.krQueue.find((q) => q.normalized_url === norm)
+    },
+    krCardIdFor(item: Collection): string {
+      if (store.krCollectionCards[item.id]) return store.krCollectionCards[item.id]
+      const q = this.krQueueFor(item)
+      return q?.card_id || ''
+    },
+    viewRuminateCard(cardId: string) {
+      this.$router.push({ path: '/ruminate', query: { tab: 'library', card: cardId } })
+    },
+    goToRuminateQueue() {
+      this.$router.push({ path: '/ruminate', query: { tab: 'queue' } })
+    },
+    async sendToRuminate(item: Collection) {
+      this.ruminatingIds[item.id] = true
+      try {
+        await enqueueKrItem({
+          url: item.href,
+          title: item.title,
+          note: item.note || '',
+          collection_id: item.id
+        })
+        message.success('已加入反刍队列，等待 Mac 引擎处理')
+      } catch (e) {
+        const respData = (
+          e as { response?: { status?: number; data?: { card_id?: string; error?: string } } }
+        )?.response
+        if (respData?.status === 409) {
+          const cardId = respData.data?.card_id
+          if (cardId) {
+            store.krCollectionCards[item.id] = cardId
+            message.info('该链接已生成反刍卡，可直接查看')
+          } else {
+            void loadKrQueue().catch(() => {})
+            message.info(respData.data?.error || '该链接已在反刍队列中')
+          }
+        } else {
+          message.error(getApiError(e, '送去反刍失败'))
+        }
+      } finally {
+        this.ruminatingIds[item.id] = false
       }
     },
     async toggle(item: Collection) {
@@ -660,9 +740,24 @@ export default defineComponent({
     background: var(--surface);
   }
 
+  &.op-accent {
+    color: var(--accent-ink);
+    font-weight: 500;
+
+    &:hover {
+      background: var(--accent-soft);
+      color: var(--accent-ink);
+    }
+  }
+
   &.danger:hover {
     color: var(--negative);
     background: var(--negative-bg);
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
   }
 }
 

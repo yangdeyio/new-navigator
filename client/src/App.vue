@@ -56,6 +56,12 @@
                 <span v-if="openWorklogs > 0" class="nav-badge num">{{ openWorklogs }}</span>
                 <span v-else class="nav-count num">0</span>
               </router-link>
+              <router-link to="/ruminate" class="nav-item" :class="{ active: activePath === '/ruminate' }">
+                <BulbOutlined class="nav-icon" />
+                <span class="nav-label">知识反刍</span>
+                <span v-if="krPendingCount > 0" class="nav-badge num">{{ krPendingCount }}</span>
+                <span v-else class="nav-count num">{{ krTotalCards }}</span>
+              </router-link>
             </nav>
 
             <div class="rail-sep" />
@@ -241,6 +247,16 @@
               <span>工作日志</span>
               <span class="nav-count num">{{ openWorklogs }}</span>
             </router-link>
+            <router-link
+              to="/ruminate"
+              class="drawer-link"
+              :class="{ active: activePath === '/ruminate' }"
+              @click="navDrawer = false"
+            >
+              <BulbOutlined />
+              <span>知识反刍</span>
+              <span class="nav-count num">{{ krPendingCount > 0 ? krPendingCount : krTotalCards }}</span>
+            </router-link>
           </div>
           <div class="drawer-divider" />
           <div class="drawer-section-head">
@@ -359,6 +375,7 @@ import {
   HomeOutlined,
   StarOutlined,
   EditOutlined,
+  BulbOutlined,
   LogoutOutlined,
   SettingOutlined,
   MenuOutlined,
@@ -386,6 +403,7 @@ export default defineComponent({
     HomeOutlined,
     StarOutlined,
     EditOutlined,
+    BulbOutlined,
     LogoutOutlined,
     SettingOutlined,
     MenuOutlined,
@@ -445,6 +463,13 @@ export default defineComponent({
     },
     openWorklogs(): number {
       return store.worklogs.filter((w) => !w.is_done).length
+    },
+    krPendingCount(): number {
+      if (!store.krOverview) return 0
+      return store.krOverview.due_feynman + store.krOverview.active_conflicts
+    },
+    krTotalCards(): number {
+      return store.krOverview ? store.krOverview.total_cards : 0
     }
   },
   mounted() {

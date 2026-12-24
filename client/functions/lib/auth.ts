@@ -5,11 +5,20 @@ function toHex(buffer: ArrayBuffer): string {
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+export function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder()
+  const bytesA = encoder.encode(a)
+  const bytesB = encoder.encode(b)
+  const maxLen = Math.max(bytesA.length, bytesB.length)
+  let diff = bytesA.length ^ bytesB.length
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0)
+  }
   return diff === 0
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  return constantTimeEqual(a, b)
 }
 
 async function pbkdf2(password: string, saltHex: string): Promise<string> {

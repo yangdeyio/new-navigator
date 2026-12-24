@@ -5,6 +5,7 @@ import { initAuth, store } from '../store'
 const Navigator = () => import('../components/Navigator.vue')
 const Collect = () => import('../components/Collect.vue')
 const Worklog = () => import('../components/Worklog.vue')
+const Ruminate = () => import('../components/Ruminate.vue')
 const Login = () => import('../components/Login.vue')
 const Register = () => import('../components/Register.vue')
 
@@ -25,6 +26,11 @@ const router = createRouter({
       name: 'worklog',
       path: '/worklog',
       component: Worklog
+    },
+    {
+      name: 'ruminate',
+      path: '/ruminate',
+      component: Ruminate
     },
     {
       name: 'login',
