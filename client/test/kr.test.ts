@@ -1174,3 +1174,255 @@ test('KrReviewView.vue strictly omits reference_answer and rubric from DOM befor
   assert.equal(revealedRateBtns.length, 3)
   assert.equal(revealedRateBtns.every((b) => !b.hasAttribute('disabled')), true)
 })
+
+// ============================================================
+// 9. 二轮质检精准回归：队列状态机（去重历史 done / 同秒 failed / 防旧重试 / 防 done 回退）
+//    + 同对卡片 |0/|1 多关系共存与亚秒幂等
+// ============================================================
+
+test('queue state machine allows dedup done with historical digested_at and marks collection is_read=1, and blocks done downgrade', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  raw.exec(`
+    INSERT INTO collections (id, user_id, href, title, is_read)
+      VALUES (401, 1, 'https://example.com/historical-dedup', 'Historical Article', 0);
+  `)
+
+  const enq = await enqueueKrUrl(
+    db,
+    1,
+    {
+      url: 'https://example.com/historical-dedup',
+      title: 'Historical Article',
+      collection_id: 401
+    },
+    '2026-12-24T04:00:00.789Z'
+  )
+  assert.equal(enq.ok, true)
+  if (!enq.ok) return
+
+  // (a) Track A 命中本地去重卡，携历史 digested_at（2026-12-01）回报 done -> 必须转 done 并回标 is_read=1
+  const serverTime = '2026-12-24T04:01:00.000Z'
+  const pushRes = await pushKrSync(
+    db,
+    1,
+    {
+      queue_updates: [
+        {
+          cloud_queue_id: enq.item.id,
+          status: 'done',
+          card_id: 'card-hist-1',
+          updated_at: '2026-12-01T10:00:00+08:00'
+        }
+      ]
+    },
+    serverTime
+  )
+  assert.equal(pushRes.updated_queue, 1)
+
+  const qRow = raw
+    .prepare('SELECT status, card_id, updated_at FROM kr_queue WHERE id = ?')
+    .get(enq.item.id) as { status: string; card_id: string; updated_at: string }
+  assert.equal(qRow.status, 'done')
+  assert.equal(qRow.card_id, 'card-hist-1')
+  assert.equal(qRow.updated_at, serverTime)
+
+  const col = raw.prepare('SELECT is_read FROM collections WHERE id = 401').get() as { is_read: number }
+  assert.equal(col.is_read, 1)
+
+  // 防 done 回退：较旧或相等时间戳的 failed 不得将 done 降级
+  await pushKrSync(
+    db,
+    1,
+    {
+      queue_updates: [
+        {
+          cloud_queue_id: enq.item.id,
+          status: 'failed',
+          error_message: 'stale failure',
+          updated_at: '2026-12-24T04:01:00.000Z'
+        }
+      ]
+    },
+    '2026-12-24T04:02:00.000Z'
+  )
+  const qAfter = raw.prepare('SELECT status FROM kr_queue WHERE id = ?').get(enq.item.id) as {
+    status: string
+  }
+  assert.equal(qAfter.status, 'done')
+})
+
+test('queue state machine accepts same-second .000+08:00 failed for .789Z queued item and blocks older failed (-60s) over Web retry', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  // (b) 云端在 00:00:00.789Z 入队；Track A 同秒秒级 now_iso() 08:00:00+08:00 (00:00:00.000Z) 回报快速失败 -> 必须落库 failed
+  const enq = await enqueueKrUrl(
+    db,
+    1,
+    { url: 'https://example.com/same-second-fail' },
+    '2026-12-24T00:00:00.789Z'
+  )
+  assert.equal(enq.ok, true)
+  if (!enq.ok) return
+
+  await pushKrSync(
+    db,
+    1,
+    {
+      queue_updates: [
+        {
+          cloud_queue_id: enq.item.id,
+          status: 'failed',
+          error_message: '403 forbidden',
+          updated_at: '2026-12-24T08:00:00+08:00'
+        }
+      ]
+    },
+    '2026-12-24T00:00:00.900Z'
+  )
+  const qFailed = raw
+    .prepare('SELECT status, error_message FROM kr_queue WHERE id = ?')
+    .get(enq.item.id) as { status: string; error_message: string }
+  assert.equal(qFailed.status, 'failed')
+  assert.equal(qFailed.error_message, '403 forbidden')
+
+  // (c) Web 在 00:05:00.500Z 点击重试（status=queued, retries=1）；
+  // 更早的旧 failed（-60s = 00:04:00Z）及同秒 <= floorSec（00:05:00Z）都不得覆盖重试后的 queued
+  await retryKrQueueItem(db, 1, enq.item.id, '2026-12-24T00:05:00.500Z')
+  await pushKrSync(
+    db,
+    1,
+    {
+      queue_updates: [
+        {
+          cloud_queue_id: enq.item.id,
+          status: 'failed',
+          error_message: 'older -60s error',
+          updated_at: '2026-12-24T08:04:00+08:00'
+        }
+      ]
+    },
+    '2026-12-24T00:05:01.000Z'
+  )
+  const qStillQueued = raw
+    .prepare('SELECT status, error_message, retries FROM kr_queue WHERE id = ?')
+    .get(enq.item.id) as { status: string; error_message: string; retries: number }
+  assert.equal(qStillQueued.status, 'queued')
+  assert.equal(qStillQueued.error_message, '')
+  assert.equal(qStillQueued.retries, 1)
+
+  // 同秒 <= floorSec 的旧 failed 也不得覆盖 retries > 0 的 queued
+  await pushKrSync(
+    db,
+    1,
+    {
+      queue_updates: [
+        {
+          cloud_queue_id: enq.item.id,
+          status: 'failed',
+          error_message: 'same-sec stale error',
+          updated_at: '2026-12-24T08:05:00+08:00'
+        }
+      ]
+    },
+    '2026-12-24T00:05:01.000Z'
+  )
+  const qStillQueued2 = raw
+    .prepare('SELECT status FROM kr_queue WHERE id = ?')
+    .get(enq.item.id) as { status: string }
+  assert.equal(qStillQueued2.status, 'queued')
+
+  // 新一秒（00:05:01Z > floorSec）的新一轮失败应正常落库
+  await pushKrSync(
+    db,
+    1,
+    {
+      queue_updates: [
+        {
+          cloud_queue_id: enq.item.id,
+          status: 'failed',
+          error_message: 'second attempt failed',
+          updated_at: '2026-12-24T08:05:01+08:00'
+        }
+      ]
+    },
+    '2026-12-24T00:05:02.000Z'
+  )
+  const qFailedAgain = raw
+    .prepare('SELECT status, error_message FROM kr_queue WHERE id = ?')
+    .get(enq.item.id) as { status: string; error_message: string }
+  assert.equal(qFailedAgain.status, 'failed')
+  assert.equal(qFailedAgain.error_message, 'second attempt failed')
+})
+
+test('same card pair supports |0 and |1 multi-relations and sub-second UTC timestamps (.789Z / .200Z / .789000+08:00) behave idempotently', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  // 亚秒时间戳解析与比较：.789Z > .200Z，且 .789Z === 08:00:00.789000+08:00
+  assert.equal(isTimestampNewer('2026-12-24T00:00:00.789Z', '2026-12-24T00:00:00.200Z'), true)
+  assert.equal(isTimestampNewer('2026-12-24T00:00:00.200Z', '2026-12-24T00:00:00.789Z'), false)
+  assert.equal(
+    parseUtcTimestampMs('2026-12-24T00:00:00.789Z'),
+    parseUtcTimestampMs('2026-12-24T08:00:00.789000+08:00')
+  )
+  assert.equal(
+    isTimestampNewer('2026-12-24T08:00:00.789000+08:00', '2026-12-24T00:00:00.789Z'),
+    false
+  )
+
+  await pushKrSync(db, 1, {
+    cards: [
+      { id: 'pair-a', title: 'Pair A' },
+      { id: 'pair-b', title: 'Pair B' }
+    ],
+    relations: [
+      {
+        relation_key: 'pair-a|pair-b|conflict|0',
+        source_card_id: 'pair-a',
+        target_card_id: 'pair-b',
+        relation_type: 'conflict',
+        conflict_type: 'premise_diff',
+        summary: '前提维度冲突 #0',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T00:00:00.200Z'
+      },
+      {
+        relation_key: 'pair-a|pair-b|conflict|1',
+        source_card_id: 'pair-a',
+        target_card_id: 'pair-b',
+        relation_type: 'conflict',
+        conflict_type: 'boundary_diff',
+        summary: '边界维度冲突 #1',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T00:00:00.200Z'
+      }
+    ]
+  })
+
+  // 独立裁决 |0 为 coexist（.789Z），不影响 |1
+  await updateRelationVerdict(db, 1, 'pair-a|pair-b|conflict|0', 'coexist', '2026-12-24T00:00:00.789Z')
+
+  // 用等价亚秒 .789000+08:00 与更旧 .200Z 重推 |0 -> 幂等保留云端 coexist
+  await pushKrSync(db, 1, {
+    relations: [
+      {
+        relation_key: 'pair-a|pair-b|conflict|0',
+        source_card_id: 'pair-a',
+        target_card_id: 'pair-b',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T08:00:00.789000+08:00'
+      }
+    ]
+  })
+
+  const list = await listKrConflictsAndRelations(db, 1)
+  assert.equal(list.conflicts.length, 2)
+  const r0 = list.conflicts.find((c) => c.relation_key === 'pair-a|pair-b|conflict|0')
+  const r1 = list.conflicts.find((c) => c.relation_key === 'pair-a|pair-b|conflict|1')
+  assert.equal(r0?.verdict, 'coexist')
+  assert.equal(r1?.verdict, 'pending')
+})

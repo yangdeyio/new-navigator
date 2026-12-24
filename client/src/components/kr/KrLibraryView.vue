@@ -414,6 +414,7 @@ export default defineComponent({
       limit: 24,
       loading: false,
       loadError: false,
+      listRequestSeq: 0,
       searchTimer: null as number | null,
       drawerOpen: false,
       loadingDetail: false,
@@ -549,6 +550,7 @@ export default defineComponent({
       void this.fetchCards()
     },
     async fetchCards(append = false) {
+      const reqSeq = ++this.listRequestSeq
       this.loading = true
       this.loadError = false
       const nextOffset = append ? this.offset + this.limit : 0
@@ -567,13 +569,17 @@ export default defineComponent({
         const { data } = await axios.get<{ total: number; cards: KrCard[] }>('/api/kr/cards', {
           params
         })
+        if (reqSeq !== this.listRequestSeq) return
         this.total = data.total
         this.offset = nextOffset
         this.cards = append ? [...this.cards, ...data.cards] : data.cards
       } catch {
+        if (reqSeq !== this.listRequestSeq) return
         this.loadError = true
       } finally {
-        this.loading = false
+        if (reqSeq === this.listRequestSeq) {
+          this.loading = false
+        }
       }
     },
     reloadCards() {

@@ -211,7 +211,9 @@
             <span class="rel-badge" :class="rel.relation_type === 'transfer' ? 'transfer' : 'comp'">
               {{ rel.relation_type === 'transfer' ? '跨域迁移' : '知识互补' }}
             </span>
-            <span v-if="rel.transfer_domain" class="rel-domain">→ {{ rel.transfer_domain }}</span>
+            <span v-if="rel.transfer_domain && rel.target_card" class="rel-domain">
+              → {{ rel.transfer_domain }}
+            </span>
             <span class="band-time num">{{ relativeTime(rel.created_at) }}</span>
           </div>
           <div class="rel-cards-pair">

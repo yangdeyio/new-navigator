@@ -623,15 +623,33 @@ export async function pushKrSync(
     let effectiveCollectionId: number | null = existing?.collection_id ?? null
 
     if (existing) {
-      // 防旧时间戳覆盖云端较新状态（例如旧的 failed 覆盖 Web 端刚刚重试的 queued）
-      const isStaleUpdate =
-        Boolean(existing.updated_at) &&
-        (rawUpdatedAt
-          ? !isTimestampNewer(rawUpdatedAt, existing.updated_at)
-          : isTimestampNewer(existing.updated_at, serverTime))
-      if (isStaleUpdate) {
-        continue
+      // 状态机防旧更新：
+      // 1) 终态 done 优先：入站 status === 'done' 且现有非 done 时绝不因历史 digested_at 跳过
+      // 2) 防止 done 回退：现有已是 done 且入站非 done 时，仅入站时间戳严格晚于现有 updated_at 才允许变更
+      // 3) 精确保护 Web 重试：仅现有为 queued 且入站非 done 时按秒级对齐比对，避免同秒 .000 vs .789Z 误杀
+      if (existing.status === 'done' && status !== 'done') {
+        if (!rawUpdatedAt || !isTimestampNewer(rawUpdatedAt, existing.updated_at)) {
+          continue
+        }
+      } else if (existing.status === 'queued' && status !== 'done') {
+        const existingMs = parseUtcTimestampMs(existing.updated_at)
+        const incomingMs = parseUtcTimestampMs(rawUpdatedAt)
+        if (existingMs !== null && incomingMs !== null) {
+          const floorSec = Math.floor(existingMs / 1000) * 1000
+          if (incomingMs < floorSec || (existing.retries > 0 && incomingMs <= floorSec)) {
+            continue
+          }
+        } else if (!rawUpdatedAt && existing.updated_at && isTimestampNewer(existing.updated_at, serverTime)) {
+          continue
+        }
       }
+
+      const effectiveUpdatedAt =
+        status === 'done' && existing.status !== 'done'
+          ? isTimestampNewer(updatedAt, existing.updated_at)
+            ? updatedAt
+            : serverTime
+          : updatedAt
 
       if (!effectiveCollectionId && incomingCollectionId) {
         const ownedCol = await db
@@ -662,7 +680,7 @@ export async function pushKrSync(
           title,
           title,
           effectiveCollectionId,
-          updatedAt,
+          effectiveUpdatedAt,
           existing.id,
           userId
         )
