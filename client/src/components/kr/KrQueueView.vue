@@ -85,6 +85,7 @@
               <span class="status-pill" :class="`st-${item.status}`">
                 {{ queueStatusLabel(item.status) }}
               </span>
+              <span v-if="isStale(item)" class="stale-pill">疑似超时</span>
               <span class="row-time num">{{ relativeTime(item.updated_at || item.created_at) }}</span>
             </div>
 
@@ -116,13 +117,19 @@
               查看知识卡
             </button>
             <button
-              v-if="item.status === 'failed'"
+              v-if="canRetry(item)"
               type="button"
               class="op-btn"
               :disabled="retryingId === item.id"
               @click="onRetry(item.id)"
             >
-              {{ retryingId === item.id ? '重试中…' : '重试' }}
+              {{
+                retryingId === item.id
+                  ? '重试中…'
+                  : item.status === 'failed'
+                    ? '重试'
+                    : '重置并重试'
+              }}
             </button>
           </div>
         </div>
@@ -138,7 +145,9 @@ import { enqueueKrItem, loadKrQueue, retryKrQueueItem, store } from '../../store
 import { relativeTime } from '../../utils/format'
 import { getApiError } from '../../utils/api'
 import {
+  canRetryQueueItem,
   detectPlatform,
+  isStaleProcessingQueueItem,
   platformLabel,
   queueStatusLabel,
   safeHttpHref,
@@ -160,7 +169,9 @@ export default defineComponent({
       submitting: false,
       loading: false,
       retryingId: null as number | null,
-      statusFilter: 'all' as QueueFilter
+      statusFilter: 'all' as QueueFilter,
+      nowMs: Date.now(),
+      clockTimer: null as ReturnType<typeof setInterval> | null
     }
   },
   computed: {
@@ -192,7 +203,16 @@ export default defineComponent({
     }
   },
   mounted() {
+    this.clockTimer = setInterval(() => {
+      this.nowMs = Date.now()
+    }, 60_000)
     void this.fetchQueue()
+  },
+  beforeUnmount() {
+    if (this.clockTimer) {
+      clearInterval(this.clockTimer)
+      this.clockTimer = null
+    }
   },
   methods: {
     relativeTime,
@@ -200,8 +220,15 @@ export default defineComponent({
     queueStatusLabel,
     safeHttpHref,
     shortHost,
+    isStale(item: KrQueueItem): boolean {
+      return isStaleProcessingQueueItem(item, this.nowMs)
+    },
+    canRetry(item: KrQueueItem): boolean {
+      return canRetryQueueItem(item, this.nowMs)
+    },
     async fetchQueue() {
       this.loading = true
+      this.nowMs = Date.now()
       try {
         await loadKrQueue()
       } catch (e) {
@@ -460,6 +487,15 @@ export default defineComponent({
 .row-time {
   font-size: 12px;
   color: var(--text-3);
+}
+
+.stale-pill {
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--warning-bg);
+  color: var(--warning);
 }
 
 .row-url {

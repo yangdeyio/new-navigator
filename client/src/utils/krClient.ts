@@ -141,6 +141,46 @@ export function queueStatusLabel(status: KrQueueStatus | string): string {
   return QUEUE_STATUS_LABELS[status as KrQueueStatus] || status
 }
 
+export const KR_QUEUE_STALE_MS = 15 * 60 * 1000
+
+export function parseUtcTimeMs(input: string | null | undefined): number | null {
+  if (!input || typeof input !== 'string') return null
+  const trimmed = input.trim()
+  if (!trimmed) return null
+  let normalized = trimmed
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(normalized)) {
+    normalized = normalized.replace(' ', 'T')
+  }
+  normalized = normalized.replace(/(\.\d{3})\d+/, '$1')
+  normalized = normalized.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(normalized)) {
+    normalized = /^\d{4}-\d{2}-\d{2}$/.test(normalized) ? `${normalized}T00:00:00Z` : `${normalized}Z`
+  }
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * 判断队列项是否卡在 fetching / digesting 超过 15 分钟（基于 updated_at），供前端开放「重置并重试」
+ */
+export function isStaleProcessingQueueItem(
+  item: { status: KrQueueStatus | string; updated_at?: string | null; created_at?: string | null },
+  nowMs: number = Date.now(),
+  staleMs: number = KR_QUEUE_STALE_MS
+): boolean {
+  if (item.status !== 'fetching' && item.status !== 'digesting') return false
+  const ts = parseUtcTimeMs(item.updated_at || item.created_at)
+  if (ts === null) return false
+  return nowMs - ts >= staleMs
+}
+
+export function canRetryQueueItem(
+  item: { status: KrQueueStatus | string; updated_at?: string | null; created_at?: string | null },
+  nowMs: number = Date.now()
+): boolean {
+  return item.status === 'failed' || isStaleProcessingQueueItem(item, nowMs)
+}
+
 const RATING_LABELS: Record<KrFeynmanRating | '', string> = {
   '': '未自测',
   mastered: '已掌握',

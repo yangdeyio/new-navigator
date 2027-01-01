@@ -177,3 +177,16 @@ export function json(data: unknown, status: number = 200, headers: Record<string
     headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers }
   })
 }
+
+/**
+ * 安全解析请求体 JSON，仅接受普通 JSON 对象（拒绝 null、数组及原始值，防止下游属性访问抛 500）。
+ */
+export async function readJsonObject(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed: unknown = await request.json()
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+}

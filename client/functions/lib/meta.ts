@@ -1,4 +1,4 @@
-// 网页元信息（标题 + Favicon）安全解析工具：纯逻辑模块，供 Pages Functions 与 Node 单测共享。
+// 网页元信息（标题 + Favicon）安全解析与防 SSRF 抓取工具：纯逻辑模块，供 Pages Functions 与 Node 单测共享。
 
 const PRIVATE_IPV4_RE =
   /^(127\.|10\.|0\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/
@@ -13,6 +13,9 @@ const BLOCKED_HOSTS = new Set([
   '[::1]'
 ])
 
+export const MAX_META_REDIRECTS = 3
+export const MAX_META_HTML_BYTES = 65536
+
 // 严格公网 HTTP(S) URL 校验，阻止内网 / 回环 / 云元数据 / 非公网主机 SSRF
 export function isSafePublicUrl(raw: string): URL | null {
   if (!raw || raw.length > 2048 || /\s/.test(raw)) return null
@@ -25,7 +28,8 @@ export function isSafePublicUrl(raw: string): URL | null {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
   if (parsed.username || parsed.password) return null
 
-  const host = parsed.hostname.toLowerCase()
+  // 去掉末尾冗余点（防止 localhost. / metadata.google.internal. 等 FQDN 绕过）
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
   if (!host || BLOCKED_HOSTS.has(host)) return null
   if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) return null
   if (PRIVATE_IPV4_RE.test(host)) return null
@@ -36,6 +40,116 @@ export function isSafePublicUrl(raw: string): URL | null {
   if (!host.includes('.')) return null
 
   return parsed
+}
+
+export async function readHeadText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return (await response.text()).slice(0, maxBytes)
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let received = 0
+  try {
+    while (received < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done || !value) break
+      const remain = maxBytes - received
+      chunks.push(value.byteLength > remain ? value.subarray(0, remain) : value)
+      received += Math.min(value.byteLength, remain)
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  const merged = new Uint8Array(received)
+  let offset = 0
+  for (const c of chunks) {
+    merged.set(c, offset)
+    offset += c.byteLength
+  }
+  return new TextDecoder('utf-8').decode(merged)
+}
+
+export type SafeHtmlFetchResult =
+  | { ok: true; html: string; finalUrl: string }
+  | {
+      ok: false
+      reason: 'blocked_redirect' | 'too_many_redirects' | 'http_error' | 'non_html' | 'network_error'
+    }
+
+export interface FetchSafeHtmlOptions {
+  maxRedirects?: number
+  maxBytes?: number
+  signal?: AbortSignal
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>
+}
+
+/**
+ * 手动跟随重定向（redirect: 'manual'），逐跳复核 Location 的公网安全性（最多 maxRedirects 跳），
+ * 杜绝 fetch(..., { redirect: 'follow' }) 先访问内网/元数据再检查最终 URL 的盲 SSRF，
+ * 并在所有非 HTML / 错误 / 重定向分支显式 cancel 响应体释放连接。
+ */
+export async function fetchSafePublicHtml(
+  initialTarget: URL,
+  options: FetchSafeHtmlOptions = {}
+): Promise<SafeHtmlFetchResult> {
+  const maxRedirects = options.maxRedirects ?? MAX_META_REDIRECTS
+  const maxBytes = options.maxBytes ?? MAX_META_HTML_BYTES
+  const fetchFn = options.fetchImpl ?? ((input: string, init?: RequestInit) => fetch(input, init))
+
+  let currentUrl = initialTarget
+
+  try {
+    for (let hops = 0; hops <= maxRedirects; hops++) {
+      const res = await fetchFn(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: options.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; NavigatorMetaBot/1.0)',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1'
+        }
+      })
+
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => undefined)
+        const location = res.headers.get('Location')?.trim() || ''
+        if (!location) {
+          return { ok: false, reason: 'http_error' }
+        }
+        if (hops >= maxRedirects) {
+          return { ok: false, reason: 'too_many_redirects' }
+        }
+        let resolved: URL
+        try {
+          resolved = new URL(location, currentUrl)
+        } catch {
+          return { ok: false, reason: 'blocked_redirect' }
+        }
+        const safeNext = isSafePublicUrl(resolved.toString())
+        if (!safeNext) {
+          return { ok: false, reason: 'blocked_redirect' }
+        }
+        currentUrl = safeNext
+        continue
+      }
+
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined)
+        return { ok: false, reason: 'http_error' }
+      }
+
+      const contentType = (res.headers.get('Content-Type') || '').toLowerCase()
+      if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+        await res.body?.cancel().catch(() => undefined)
+        return { ok: false, reason: 'non_html' }
+      }
+
+      const html = await readHeadText(res, maxBytes)
+      return { ok: true, html, finalUrl: currentUrl.toString() }
+    }
+  } catch {
+    return { ok: false, reason: 'network_error' }
+  }
+
+  return { ok: false, reason: 'too_many_redirects' }
 }
 
 function decodeHtmlEntities(str: string): string {
