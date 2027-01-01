@@ -1,34 +1,14 @@
 import { json } from '../lib/auth.ts'
-import { isSafePublicUrl, extractPageMeta } from '../lib/meta.ts'
+import {
+  MAX_META_HTML_BYTES,
+  MAX_META_REDIRECTS,
+  extractPageMeta,
+  fetchSafePublicHtml,
+  isSafePublicUrl
+} from '../lib/meta.ts'
 
 const FETCH_TIMEOUT_MS = 3500
-const MAX_HTML_BYTES = 65536
 const CACHE_TTL_SECONDS = 86400
-
-async function readHeadText(response: Response, maxBytes: number): Promise<string> {
-  if (!response.body) return (await response.text()).slice(0, maxBytes)
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let received = 0
-  try {
-    while (received < maxBytes) {
-      const { done, value } = await reader.read()
-      if (done || !value) break
-      const remain = maxBytes - received
-      chunks.push(value.byteLength > remain ? value.subarray(0, remain) : value)
-      received += Math.min(value.byteLength, remain)
-    }
-  } finally {
-    await reader.cancel().catch(() => undefined)
-  }
-  const merged = new Uint8Array(received)
-  let offset = 0
-  for (const c of chunks) {
-    merged.set(c, offset)
-    offset += c.byteLength
-  }
-  return new TextDecoder('utf-8').decode(merged)
-}
 
 export async function onRequestGet(context: HandlerContext): Promise<Response> {
   const { request } = context
@@ -49,26 +29,16 @@ export async function onRequestGet(context: HandlerContext): Promise<Response> {
 
   let meta = { title: '', icon: `${target.origin}/favicon.ico` }
   try {
-    const res = await fetch(target.toString(), {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; NavigatorMetaBot/1.0)',
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1'
-      }
+    const fetched = await fetchSafePublicHtml(target, {
+      maxRedirects: MAX_META_REDIRECTS,
+      maxBytes: MAX_META_HTML_BYTES,
+      signal: controller.signal
     })
-    // 防止重定向跳转到内网地址
-    const finalUrl = isSafePublicUrl(res.url || target.toString())
-    if (res.ok && finalUrl) {
-      const contentType = res.headers.get('Content-Type') || ''
-      if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
-        const html = await readHeadText(res, MAX_HTML_BYTES)
-        meta = extractPageMeta(html, finalUrl.toString())
-      }
+    if (fetched.ok) {
+      meta = extractPageMeta(fetched.html, fetched.finalUrl)
+    } else if (fetched.reason === 'blocked_redirect') {
+      return json({ error: '网址重定向目标不允许访问' }, 400)
     }
-  } catch {
-    // 目标站点超时/拒绝时降级返回默认 favicon 路径，不报错打断添加流程
   } finally {
     clearTimeout(timer)
   }

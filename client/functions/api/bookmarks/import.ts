@@ -1,5 +1,5 @@
-import { json } from '../../lib/auth.ts'
-import { validateBookmark } from '../../lib/bookmarks.ts'
+import { json, readJsonObject } from '../../lib/auth.ts'
+import { runChunkedBatch, validateBookmark } from '../../lib/bookmarks.ts'
 
 const MAX_IMPORT = 2000
 
@@ -7,12 +7,8 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   const { request, env } = context
   const userId = context.data.user.sub
 
-  let body: { bookmarks?: unknown }
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const items = Array.isArray(body.bookmarks) ? body.bookmarks : []
   if (items.length === 0) return json({ error: '没有可导入的书签' }, 400)
@@ -48,7 +44,8 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   const stmt = env.DB.prepare(
     'INSERT INTO bookmarks (user_id, category, href, value, sort) VALUES (?, ?, ?, ?, ?)'
   )
-  await env.DB.batch(
+  await runChunkedBatch(
+    env.DB,
     rows.map((row) => {
       counters[row.category] = (counters[row.category] || 0) + 1
       return stmt.bind(userId, row.category, row.href, row.value, counters[row.category])

@@ -1,4 +1,4 @@
-import { json, parsePositiveIntId } from '../../lib/auth.ts'
+import { json, parsePositiveIntId, readJsonObject } from '../../lib/auth.ts'
 
 const MAX_CONTENT_LENGTH = 500
 
@@ -8,12 +8,8 @@ export async function onRequestPut(context: HandlerContext): Promise<Response> {
   const id = parsePositiveIntId(params.id)
   if (!id) return json({ error: '日志 ID 无效' }, 400)
 
-  let body: Record<string, unknown>
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const updates: Record<string, string | number> = {}
   if (body.content !== undefined) {

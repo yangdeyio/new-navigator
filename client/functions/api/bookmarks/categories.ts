@@ -1,4 +1,4 @@
-import { json } from '../../lib/auth.ts'
+import { json, readJsonObject } from '../../lib/auth.ts'
 import { MAX_CATEGORY_LENGTH } from '../../lib/bookmarks.ts'
 
 // 重命名分类：将某用户下 from 分类的全部书签迁移到 to 分类
@@ -6,12 +6,8 @@ export async function onRequestPut(context: HandlerContext): Promise<Response> {
   const { request, env, data } = context
   const userId = data.user.sub
 
-  let body: { from?: unknown; to?: unknown }
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const from = String(body.from || '').trim()
   const to = String(body.to || '').trim()

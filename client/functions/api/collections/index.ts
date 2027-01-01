@@ -1,4 +1,4 @@
-import { json } from '../../lib/auth.ts'
+import { json, readJsonObject } from '../../lib/auth.ts'
 import { isValidHref } from '../../lib/bookmarks.ts'
 
 const MAX_TITLE_LENGTH = 120
@@ -18,12 +18,8 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   const { request, env, data } = context
   const userId = data.user.sub
 
-  let body: Record<string, unknown>
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const href = String(body.href || '').trim()
   const title = String(body.title || '').trim()

@@ -18,33 +18,45 @@
         </div>
       </div>
 
-      <!-- 顶部概览指标带 -->
-      <div class="metrics-strip">
-        <button type="button" class="metric-cell" @click="switchTab('library')">
-          <span class="metric-label">知识卡总数</span>
-          <span class="metric-val num">{{ overview?.total_cards ?? 0 }}</span>
-          <span class="metric-sub num">近 7 天 +{{ overview?.recent_7d_cards ?? 0 }}</span>
-        </button>
-        <button type="button" class="metric-cell" @click="switchTab('conflicts')">
-          <span class="metric-label">活跃冲突</span>
-          <span class="metric-val num" :class="{ warn: (overview?.active_conflicts ?? 0) > 0 }">
-            {{ overview?.active_conflicts ?? 0 }}
-          </span>
-          <span class="metric-sub">双端有效 · 待裁决</span>
-        </button>
-        <button type="button" class="metric-cell" @click="switchTab('review')">
-          <span class="metric-label">待复习费曼</span>
-          <span class="metric-val num" :class="{ accent: (overview?.due_feynman ?? 0) > 0 }">
-            {{ overview?.due_feynman ?? 0 }}
-          </span>
-          <span class="metric-sub num">共 {{ overview?.total_feynman ?? 0 }} 题</span>
-        </button>
-        <button type="button" class="metric-cell" @click="switchTab('queue')">
-          <span class="metric-label">投喂队列</span>
-          <span class="metric-val num">{{ overview?.queued_count ?? 0 }}</span>
-          <span class="metric-sub">待拉取 / 处理中</span>
-        </button>
+      <!-- 顶部概览指标带（诚实错误态 UI-03：失败时显式报错并提供重试，不再静默显示全 0） -->
+      <div v-if="overviewError && !overview" class="overview-error app-panel" role="alert">
+        <span>知识反刍概览加载失败，请检查网络后重试。</span>
+        <a-button size="small" type="primary" :loading="loadingOverview" @click="refreshOverview">
+          重新加载
+        </a-button>
       </div>
+      <template v-else>
+        <div v-if="overviewError" class="overview-error compact app-panel" role="alert">
+          <span>概览统计刷新失败，当前显示为上次缓存数据。</span>
+          <a-button size="small" :loading="loadingOverview" @click="refreshOverview">重试</a-button>
+        </div>
+        <div class="metrics-strip">
+          <button type="button" class="metric-cell" @click="switchTab('library')">
+            <span class="metric-label">知识卡总数</span>
+            <span class="metric-val num">{{ overview?.total_cards ?? 0 }}</span>
+            <span class="metric-sub num">近 7 天 +{{ overview?.recent_7d_cards ?? 0 }}</span>
+          </button>
+          <button type="button" class="metric-cell" @click="switchTab('conflicts')">
+            <span class="metric-label">活跃冲突</span>
+            <span class="metric-val num" :class="{ warn: (overview?.active_conflicts ?? 0) > 0 }">
+              {{ overview?.active_conflicts ?? 0 }}
+            </span>
+            <span class="metric-sub">双端有效 · 待裁决</span>
+          </button>
+          <button type="button" class="metric-cell" @click="switchTab('review')">
+            <span class="metric-label">待复习费曼</span>
+            <span class="metric-val num" :class="{ accent: (overview?.due_feynman ?? 0) > 0 }">
+              {{ overview?.due_feynman ?? 0 }}
+            </span>
+            <span class="metric-sub num">共 {{ overview?.total_feynman ?? 0 }} 题</span>
+          </button>
+          <button type="button" class="metric-cell" @click="switchTab('queue')">
+            <span class="metric-label">投喂队列</span>
+            <span class="metric-val num">{{ overview?.queued_count ?? 0 }}</span>
+            <span class="metric-sub">待拉取 / 处理中</span>
+          </button>
+        </div>
+      </template>
 
       <!-- 4 子视图切换导航 -->
       <nav class="view-tabs" role="tablist" aria-label="知识反刍子视图">
@@ -123,6 +135,12 @@ export default defineComponent({
     overview(): KrOverview | null {
       return store.krOverview
     },
+    overviewError(): boolean {
+      return store.krOverviewError
+    },
+    loadingOverview(): boolean {
+      return store.loadingKrOverview
+    },
     heartbeatLabel(): string {
       const ts =
         this.overview?.sync_state?.mac_heartbeat_at || this.overview?.sync_state?.last_push_at || ''
@@ -170,7 +188,7 @@ export default defineComponent({
       try {
         await loadKrOverview()
       } catch {
-        /* 局部降级 */
+        /* 错误状态由 store.krOverviewError 驱动概览区显式报错与重试按钮 */
       }
     },
     switchTab(tab: RuminateTab) {
@@ -260,6 +278,24 @@ export default defineComponent({
   border-radius: 50%;
   background: var(--control);
   flex-shrink: 0;
+}
+
+.overview-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-color: var(--negative);
+  background: var(--negative-bg);
+  color: var(--negative);
+  font-size: 13.5px;
+
+  &.compact {
+    padding: 8px 14px;
+    font-size: 12.5px;
+  }
 }
 
 .metrics-strip {

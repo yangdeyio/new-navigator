@@ -26,4 +26,20 @@ export function validateBookmark({ category, href, value }: BookmarkLike): strin
   return null
 }
 
+export const BOOKMARK_BATCH_CHUNK_SIZE = 100
+
+export interface BatchableDb<TStmt = unknown> {
+  batch(statements: TStmt[]): Promise<unknown>
+}
+
+export async function runChunkedBatch<TStmt>(
+  db: BatchableDb<TStmt>,
+  statements: TStmt[],
+  chunkSize: number = BOOKMARK_BATCH_CHUNK_SIZE
+): Promise<void> {
+  for (let i = 0; i < statements.length; i += chunkSize) {
+    await db.batch(statements.slice(i, i + chunkSize))
+  }
+}
+
 export { MAX_CATEGORY_LENGTH, MAX_VALUE_LENGTH, MAX_HREF_LENGTH }

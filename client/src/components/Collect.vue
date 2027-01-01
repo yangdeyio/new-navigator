@@ -127,13 +127,19 @@
               查看反刍卡
             </button>
             <button
-              v-else-if="krQueueFor(item) && krQueueFor(item)!.status === 'failed'"
+              v-else-if="krQueueFor(item) && canRetryQueue(krQueueFor(item)!)"
               type="button"
               class="op-text op-warn"
               :disabled="ruminatingIds[item.id]"
               @click="retryRuminate(item, krQueueFor(item)!)"
             >
-              {{ ruminatingIds[item.id] ? '重试中…' : '重试反刍' }}
+              {{
+                ruminatingIds[item.id]
+                  ? '重试中…'
+                  : krQueueFor(item)!.status === 'failed'
+                    ? '重试反刍'
+                    : '重置并重试'
+              }}
             </button>
             <button
               v-else-if="krQueueFor(item)"
@@ -224,7 +230,7 @@ import {
 } from '../store'
 import { relativeTime } from '../utils/format'
 import { getApiError } from '../utils/api'
-import { normalizeUrlClient } from '../utils/krClient'
+import { canRetryQueueItem, normalizeUrlClient } from '../utils/krClient'
 import type { Collection, KrQueueItem } from '../types'
 
 type FilterKey = 'all' | 'unread' | 'read'
@@ -249,7 +255,9 @@ export default defineComponent({
       editHref: '',
       editNote: '',
       editError: '',
-      ruminatingIds: {} as Record<number, boolean>
+      ruminatingIds: {} as Record<number, boolean>,
+      nowMs: Date.now(),
+      clockTimer: null as ReturnType<typeof setInterval> | null
     }
   },
   computed: {
@@ -290,9 +298,18 @@ export default defineComponent({
     }
   },
   mounted() {
+    this.clockTimer = setInterval(() => {
+      this.nowMs = Date.now()
+    }, 60_000)
     if (!store.collectionsLoaded && !store.loadingCollections) this.load()
     if (!store.krQueueLoaded && !store.loadingKrQueue) {
       void loadKrQueue().catch(() => {})
+    }
+  },
+  beforeUnmount() {
+    if (this.clockTimer) {
+      clearInterval(this.clockTimer)
+      this.clockTimer = null
     }
   },
   methods: {
@@ -431,6 +448,9 @@ export default defineComponent({
       if (store.krCollectionCards[item.id]) return store.krCollectionCards[item.id]
       const q = this.krQueueFor(item)
       return q?.card_id || ''
+    },
+    canRetryQueue(queueItem: KrQueueItem): boolean {
+      return canRetryQueueItem(queueItem, this.nowMs)
     },
     viewRuminateCard(cardId: string) {
       this.$router.push({ path: '/ruminate', query: { tab: 'library', card: cardId } })

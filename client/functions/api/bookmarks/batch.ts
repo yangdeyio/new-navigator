@@ -1,17 +1,13 @@
-import { json } from '../../lib/auth.ts'
-import { MAX_CATEGORY_LENGTH } from '../../lib/bookmarks.ts'
+import { json, readJsonObject } from '../../lib/auth.ts'
+import { MAX_CATEGORY_LENGTH, runChunkedBatch } from '../../lib/bookmarks.ts'
 
 // 批量删除或批量移动书签
 export async function onRequestPost(context: HandlerContext): Promise<Response> {
   const { request, env, data } = context
   const userId = data.user.sub
 
-  let body: { action?: unknown; ids?: unknown; category?: unknown }
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const action = String(body.action || '')
   if (action !== 'delete' && action !== 'move') {
@@ -31,7 +27,10 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
 
   if (action === 'delete') {
     const stmt = env.DB.prepare('DELETE FROM bookmarks WHERE id = ? AND user_id = ?')
-    await env.DB.batch(ids.map((id) => stmt.bind(id, userId)))
+    await runChunkedBatch(
+      env.DB,
+      ids.map((id) => stmt.bind(id, userId))
+    )
     return json({ ok: true, count: ids.length })
   }
 
@@ -46,6 +45,9 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   let sort = maxRow?.max_sort ?? 0
 
   const stmt = env.DB.prepare('UPDATE bookmarks SET category = ?, sort = ? WHERE id = ? AND user_id = ?')
-  await env.DB.batch(ids.map((id) => stmt.bind(category, ++sort, id, userId)))
+  await runChunkedBatch(
+    env.DB,
+    ids.map((id) => stmt.bind(category, ++sort, id, userId))
+  )
   return json({ ok: true, count: ids.length })
 }

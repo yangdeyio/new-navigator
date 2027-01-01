@@ -1,4 +1,4 @@
-import { verifyPassword, signJwt, sessionCookie, getClientIp, json } from '../../lib/auth.ts'
+import { verifyPassword, signJwt, sessionCookie, getClientIp, json, readJsonObject } from '../../lib/auth.ts'
 import {
   checkAttempt,
   recordFailure,
@@ -10,12 +10,8 @@ import {
 export async function onRequestPost(context: HandlerContext): Promise<Response> {
   const { request, env } = context
 
-  let body: Record<string, unknown>
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const username = String(body.username || '').trim()
   const password = String(body.password || '')

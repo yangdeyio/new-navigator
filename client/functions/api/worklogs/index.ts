@@ -1,4 +1,4 @@
-import { json } from '../../lib/auth.ts'
+import { json, readJsonObject } from '../../lib/auth.ts'
 
 const MAX_CONTENT_LENGTH = 500
 
@@ -16,12 +16,8 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   const { request, env, data } = context
   const userId = data.user.sub
 
-  let body: Record<string, unknown>
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const content = String(body.content || '').trim()
   if (!content) return json({ error: '内容不能为空' }, 400)

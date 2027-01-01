@@ -63,6 +63,7 @@ export interface KrCardDbRow {
   title: string
   source_type: string
   source_url: string
+  normalized_source_url?: string
   author: string
   captured_at: string
   digested_at: string
@@ -84,6 +85,11 @@ export interface KrCardDbRow {
   feynman_count: number
   search_text: string
   updated_at: string
+}
+
+type KrCardListDbRow = Omit<KrCardDbRow, 'raw_excerpt' | 'search_text'> & {
+  raw_excerpt?: string
+  search_text?: string
 }
 
 export interface KrCardDto {
@@ -151,6 +157,32 @@ export interface KrFeynmanDbRow {
   card_source_type?: string | null
 }
 
+// 列表/冲突视图必需列（刻意排除大字段 raw_excerpt 与 search_text，大幅降低 Worker 内存与 CPU 消耗）
+const KR_CARD_LIST_COLUMNS = `id, slug, card_path, title, source_type, source_url, author,
+  captured_at, digested_at, model, domains_json, tags_json, zpd_level,
+  user_note, one_liner, core_mechanisms_json, key_facts_json,
+  implicit_assumptions_json, boundaries_json, word_count, fetch_method,
+  related_count, conflict_count, feynman_count, updated_at`
+
+// Cloudflare D1 单条 SQL 绑定参数硬上限为 100；IN (...) 按 90 分片预留 user_id 等固定参数
+export const KR_D1_IN_CHUNK_SIZE = 90
+export const KR_PREFETCH_IN_LIMIT = 270
+export const KR_SYNC_BATCH_SIZE = 50
+export const KR_SYNC_MAX_ITEMS = 1000
+export const KR_SYNC_MAX_WRITE_STATEMENTS = 1000
+
+const MAX_SQL_FILTER_FACETS = 20
+const MAX_SQL_RELEVANCE_TERMS = 3
+
+export class KrSyncLimitError extends Error {
+  readonly status: number = 413
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'KrSyncLimitError'
+  }
+}
+
 function asString(val: unknown, fallback = ''): string {
   return typeof val === 'string' ? val : val == null ? fallback : String(val)
 }
@@ -167,7 +199,19 @@ function parseOptionalCollectionId(val: unknown): number | null {
   return null
 }
 
-function mapCardRow(row: KrCardDbRow, activeConflictCount = 0): KrCardDto {
+function escapeSqlLike(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&')
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size))
+  }
+  return chunks
+}
+
+function mapCardRow(row: KrCardListDbRow, activeConflictCount = 0): KrCardDto {
   return {
     id: row.id,
     slug: row.slug,
@@ -188,7 +232,7 @@ function mapCardRow(row: KrCardDbRow, activeConflictCount = 0): KrCardDto {
     key_facts: safeJsonStringArray(row.key_facts_json),
     implicit_assumptions: safeJsonStringArray(row.implicit_assumptions_json),
     boundaries: safeJsonStringArray(row.boundaries_json),
-    raw_excerpt: row.raw_excerpt,
+    raw_excerpt: row.raw_excerpt ?? '',
     word_count: row.word_count,
     fetch_method: row.fetch_method,
     related_count: row.related_count,
@@ -295,8 +339,6 @@ export interface KrSyncPushPayload {
   queue_updates?: Record<string, unknown>[]
 }
 
-export const KR_SYNC_BATCH_SIZE = 50
-
 interface KrQueueLiteRow {
   id: number
   normalized_url: string
@@ -319,6 +361,197 @@ async function executeWriteStatements(db: KrDb, statements: KrDbStatement[]): Pr
   }
 }
 
+async function prefetchRelations(
+  db: KrDb,
+  userId: number | string,
+  keys: string[]
+): Promise<{ relation_key: string; verdict: KrVerdict; verdict_updated_at: string }[]> {
+  if (keys.length === 0) return []
+  if (keys.length > KR_PREFETCH_IN_LIMIT) {
+    const res = await db
+      .prepare('SELECT relation_key, verdict, verdict_updated_at FROM kr_relations WHERE user_id = ?')
+      .bind(userId)
+      .all<{ relation_key: string; verdict: KrVerdict; verdict_updated_at: string }>()
+    return res.results || []
+  }
+  const chunks = chunkArray(keys, KR_D1_IN_CHUNK_SIZE)
+  const settled = await Promise.all(
+    chunks.map((chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ')
+      return db
+        .prepare(
+          `SELECT relation_key, verdict, verdict_updated_at
+           FROM kr_relations
+           WHERE user_id = ? AND relation_key IN (${placeholders})`
+        )
+        .bind(userId, ...chunk)
+        .all<{ relation_key: string; verdict: KrVerdict; verdict_updated_at: string }>()
+    })
+  )
+  return settled.flatMap((res) => res.results || [])
+}
+
+async function prefetchFeynmanCards(
+  db: KrDb,
+  userId: number | string,
+  quizIds: string[]
+): Promise<
+  {
+    quiz_id: string
+    attempts: number
+    last_rating: '' | KrFeynmanRating
+    next_review_at: string
+    rating_updated_at: string
+  }[]
+> {
+  if (quizIds.length === 0) return []
+  if (quizIds.length > KR_PREFETCH_IN_LIMIT) {
+    const res = await db
+      .prepare(
+        `SELECT quiz_id, attempts, last_rating, next_review_at, rating_updated_at
+         FROM kr_feynman_cards
+         WHERE user_id = ?`
+      )
+      .bind(userId)
+      .all<{
+        quiz_id: string
+        attempts: number
+        last_rating: '' | KrFeynmanRating
+        next_review_at: string
+        rating_updated_at: string
+      }>()
+    return res.results || []
+  }
+  const chunks = chunkArray(quizIds, KR_D1_IN_CHUNK_SIZE)
+  const settled = await Promise.all(
+    chunks.map((chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ')
+      return db
+        .prepare(
+          `SELECT quiz_id, attempts, last_rating, next_review_at, rating_updated_at
+           FROM kr_feynman_cards
+           WHERE user_id = ? AND quiz_id IN (${placeholders})`
+        )
+        .bind(userId, ...chunk)
+        .all<{
+          quiz_id: string
+          attempts: number
+          last_rating: '' | KrFeynmanRating
+          next_review_at: string
+          rating_updated_at: string
+        }>()
+    })
+  )
+  return settled.flatMap((res) => res.results || [])
+}
+
+async function prefetchQueueRows(
+  db: KrDb,
+  userId: number | string,
+  queueIds: number[],
+  normalizedUrls: string[]
+): Promise<KrQueueLiteRow[]> {
+  const totalKeys = queueIds.length + normalizedUrls.length
+  if (totalKeys === 0) return []
+
+  if (totalKeys > KR_PREFETCH_IN_LIMIT) {
+    const res = await db
+      .prepare(
+        `SELECT id, normalized_url, status, retries, collection_id, updated_at
+         FROM kr_queue
+         WHERE user_id = ?`
+      )
+      .bind(userId)
+      .all<KrQueueLiteRow>()
+    return res.results || []
+  }
+
+  // id 与 normalized_url 合计 <= 90 时合并为单条 OR IN 查询（1 + <=90 <= 91 参数）
+  if (totalKeys <= KR_D1_IN_CHUNK_SIZE) {
+    const clauses: string[] = []
+    const params: unknown[] = [userId]
+    if (queueIds.length > 0) {
+      clauses.push(`id IN (${queueIds.map(() => '?').join(', ')})`)
+      params.push(...queueIds)
+    }
+    if (normalizedUrls.length > 0) {
+      clauses.push(`normalized_url IN (${normalizedUrls.map(() => '?').join(', ')})`)
+      params.push(...normalizedUrls)
+    }
+    const res = await db
+      .prepare(
+        `SELECT id, normalized_url, status, retries, collection_id, updated_at
+         FROM kr_queue
+         WHERE user_id = ? AND (${clauses.join(' OR ')})`
+      )
+      .bind(...params)
+      .all<KrQueueLiteRow>()
+    return res.results || []
+  }
+
+  // 91..270 之间按 90 分片并发查 id 与 normalized_url，再按 id 去重
+  const queries: Promise<{ results?: KrQueueLiteRow[] }>[] = []
+  for (const chunk of chunkArray(queueIds, KR_D1_IN_CHUNK_SIZE)) {
+    const placeholders = chunk.map(() => '?').join(', ')
+    queries.push(
+      db
+        .prepare(
+          `SELECT id, normalized_url, status, retries, collection_id, updated_at
+           FROM kr_queue
+           WHERE user_id = ? AND id IN (${placeholders})`
+        )
+        .bind(userId, ...chunk)
+        .all<KrQueueLiteRow>()
+    )
+  }
+  for (const chunk of chunkArray(normalizedUrls, KR_D1_IN_CHUNK_SIZE)) {
+    const placeholders = chunk.map(() => '?').join(', ')
+    queries.push(
+      db
+        .prepare(
+          `SELECT id, normalized_url, status, retries, collection_id, updated_at
+           FROM kr_queue
+           WHERE user_id = ? AND normalized_url IN (${placeholders})`
+        )
+        .bind(userId, ...chunk)
+        .all<KrQueueLiteRow>()
+    )
+  }
+  const settled = await Promise.all(queries)
+  const dedup = new Map<number, KrQueueLiteRow>()
+  for (const res of settled) {
+    for (const row of res.results || []) {
+      dedup.set(row.id, row)
+    }
+  }
+  return [...dedup.values()]
+}
+
+async function prefetchOwnedCollectionIds(
+  db: KrDb,
+  userId: number | string,
+  colIds: number[]
+): Promise<Set<number>> {
+  const owned = new Set<number>()
+  if (colIds.length === 0) return owned
+  const chunks = chunkArray(colIds, KR_D1_IN_CHUNK_SIZE)
+  const settled = await Promise.all(
+    chunks.map((chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ')
+      return db
+        .prepare(`SELECT id FROM collections WHERE user_id = ? AND id IN (${placeholders})`)
+        .bind(userId, ...chunk)
+        .all<{ id: number }>()
+    })
+  )
+  for (const res of settled) {
+    for (const row of res.results || []) {
+      owned.add(row.id)
+    }
+  }
+  return owned
+}
+
 export async function pushKrSync(
   db: KrDb,
   userId: number | string,
@@ -330,68 +563,59 @@ export async function pushKrSync(
   const feynmanCards = Array.isArray(payload.feynman_cards) ? payload.feynman_cards : []
   const queueUpdates = Array.isArray(payload.queue_updates) ? payload.queue_updates : []
 
-  // 按需批量预取已有记录，消除循环内 N+1 SELECT（数组为空时不发无用查询）
+  const totalIncomingItems =
+    cards.length + relations.length + feynmanCards.length + queueUpdates.length
+  if (totalIncomingItems > KR_SYNC_MAX_ITEMS) {
+    throw new KrSyncLimitError(
+      `单次同步条目数超限（${totalIncomingItems} > ${KR_SYNC_MAX_ITEMS}），请分批推送`
+    )
+  }
+
+  // 先抽取入站有效去重 key，<=270 时按 90 分片 IN (...) 精确预取，避免增量同步全表扫描
+  const incomingRelKeySet = new Set<string>()
+  for (const raw of relations) {
+    if (!raw || typeof raw !== 'object') continue
+    const sourceCardId = asString(raw.source_card_id).trim()
+    const targetCardId = asString(raw.target_card_id).trim()
+    const relationTypeRaw = asString(raw.relation_type).trim() as KrRelationType
+    if (!KR_RELATION_TYPES.has(relationTypeRaw)) continue
+    if (!sourceCardId) continue
+    if (relationTypeRaw !== 'transfer' && !targetCardId) continue
+    const relationKey =
+      asString(raw.relation_key).trim() || `${sourceCardId}|${targetCardId}|${relationTypeRaw}|0`
+    incomingRelKeySet.add(relationKey)
+  }
+
+  const incomingQuizIdSet = new Set<string>()
+  for (const raw of feynmanCards) {
+    if (!raw || typeof raw !== 'object') continue
+    const quizId = asString(raw.quiz_id).trim()
+    const cardId = asString(raw.card_id).trim()
+    if (!quizId || !cardId) continue
+    incomingQuizIdSet.add(quizId)
+  }
+
+  const incomingQueueIdSet = new Set<number>()
+  const incomingQueueNormUrlSet = new Set<string>()
   const incomingColIdSet = new Set<number>()
   for (const raw of queueUpdates) {
     if (!raw || typeof raw !== 'object') continue
+    const cloudQueueId = parseOptionalCollectionId(raw.cloud_queue_id ?? raw.id)
+    const rawUrl = sanitizeHttpUrl(raw.url)
+    const normalizedUrl =
+      (typeof raw.normalized_url === 'string' && raw.normalized_url.trim()) ||
+      (rawUrl ? normalizeUrl(rawUrl) : '')
     const colId = parseOptionalCollectionId(raw.collection_id)
+    if (cloudQueueId) incomingQueueIdSet.add(cloudQueueId)
+    if (normalizedUrl) incomingQueueNormUrlSet.add(normalizedUrl)
     if (colId) incomingColIdSet.add(colId)
   }
 
   const [relRows, feynmanRows, queueRows, ownedCollectionIds] = await Promise.all([
-    relations.length > 0
-      ? db
-          .prepare('SELECT relation_key, verdict, verdict_updated_at FROM kr_relations WHERE user_id = ?')
-          .bind(userId)
-          .all<{ relation_key: string; verdict: KrVerdict; verdict_updated_at: string }>()
-          .then((res) => res.results || [])
-      : Promise.resolve([]),
-    feynmanCards.length > 0
-      ? db
-          .prepare(
-            `SELECT quiz_id, attempts, last_rating, next_review_at, rating_updated_at
-             FROM kr_feynman_cards
-             WHERE user_id = ?`
-          )
-          .bind(userId)
-          .all<{
-            quiz_id: string
-            attempts: number
-            last_rating: '' | KrFeynmanRating
-            next_review_at: string
-            rating_updated_at: string
-          }>()
-          .then((res) => res.results || [])
-      : Promise.resolve([]),
-    queueUpdates.length > 0
-      ? db
-          .prepare(
-            `SELECT id, normalized_url, status, retries, collection_id, updated_at
-             FROM kr_queue
-             WHERE user_id = ?`
-          )
-          .bind(userId)
-          .all<KrQueueLiteRow>()
-          .then((res) => res.results || [])
-      : Promise.resolve([]),
-    (async () => {
-      const owned = new Set<number>()
-      if (incomingColIdSet.size === 0) return owned
-      const colIds = [...incomingColIdSet]
-      // D1 单条 SQL 绑定参数上限 100，按 90 分片查询（留出 user_id）
-      for (let i = 0; i < colIds.length; i += 90) {
-        const chunk = colIds.slice(i, i + 90)
-        const placeholders = chunk.map(() => '?').join(', ')
-        const colRes = await db
-          .prepare(`SELECT id FROM collections WHERE user_id = ? AND id IN (${placeholders})`)
-          .bind(userId, ...chunk)
-          .all<{ id: number }>()
-        for (const row of colRes.results || []) {
-          owned.add(row.id)
-        }
-      }
-      return owned
-    })()
+    prefetchRelations(db, userId, [...incomingRelKeySet]),
+    prefetchFeynmanCards(db, userId, [...incomingQuizIdSet]),
+    prefetchQueueRows(db, userId, [...incomingQueueIdSet], [...incomingQueueNormUrlSet]),
+    prefetchOwnedCollectionIds(db, userId, [...incomingColIdSet])
   ])
 
   const existingRelations = new Map<string, { verdict: KrVerdict; verdict_updated_at: string }>()
@@ -430,6 +654,16 @@ export async function pushKrSync(
     }
   }
 
+  // 循环外按需复用 7 条写 SQL 的 prepared statement，避免每条记录重复 prepare()
+  type PreparedSql = ReturnType<KrDb['prepare']>
+  let cardUpsertStmt: PreparedSql | null = null
+  let relationUpsertStmt: PreparedSql | null = null
+  let feynmanUpsertStmt: PreparedSql | null = null
+  let queueUpdateByIdStmt: PreparedSql | null = null
+  let queueUpdateByUrlStmt: PreparedSql | null = null
+  let queueInsertStmt: PreparedSql | null = null
+  let collectionReadStmt: PreparedSql | null = null
+
   const writeStatements: KrDbStatement[] = []
   let upsertedCards = 0
   let upsertedRelations = 0
@@ -442,14 +676,23 @@ export async function pushKrSync(
     if (!id) continue
 
     const sourceUrl = sanitizeHttpUrl(raw.source_url)
-    const domainsJson = toJsonStringArray(raw.domains_json ?? raw.domains)
-    const tagsJson = toJsonStringArray(raw.tags_json ?? raw.tags)
-    const coreMechanismsJson = toJsonStringArray(raw.core_mechanisms_json ?? raw.core_mechanisms)
-    const keyFactsJson = toJsonStringArray(raw.key_facts_json ?? raw.key_facts)
-    const implicitAssumptionsJson = toJsonStringArray(
+    const normalizedSourceUrl = sourceUrl ? normalizeUrl(sourceUrl) : ''
+    // 先归一化为 string[]，一次 JSON.stringify 落库并直接复用于 search_text，消除双重序列化
+    const domains = safeJsonStringArray(raw.domains_json ?? raw.domains)
+    const tags = safeJsonStringArray(raw.tags_json ?? raw.tags)
+    const coreMechanisms = safeJsonStringArray(raw.core_mechanisms_json ?? raw.core_mechanisms)
+    const keyFacts = safeJsonStringArray(raw.key_facts_json ?? raw.key_facts)
+    const implicitAssumptions = safeJsonStringArray(
       raw.implicit_assumptions_json ?? raw.implicit_assumptions
     )
-    const boundariesJson = toJsonStringArray(raw.boundaries_json ?? raw.boundaries)
+    const boundaries = safeJsonStringArray(raw.boundaries_json ?? raw.boundaries)
+
+    const domainsJson = JSON.stringify(domains)
+    const tagsJson = JSON.stringify(tags)
+    const coreMechanismsJson = JSON.stringify(coreMechanisms)
+    const keyFactsJson = JSON.stringify(keyFacts)
+    const implicitAssumptionsJson = JSON.stringify(implicitAssumptions)
+    const boundariesJson = JSON.stringify(boundaries)
 
     const title = asString(raw.title).trim()
     const oneLiner = asString(raw.one_liner).trim()
@@ -465,85 +708,89 @@ export async function pushKrSync(
         author,
         user_note: userNote,
         raw_excerpt: rawExcerpt,
-        domains: safeJsonStringArray(domainsJson),
-        tags: safeJsonStringArray(tagsJson),
-        core_mechanisms: safeJsonStringArray(coreMechanismsJson),
-        key_facts: safeJsonStringArray(keyFactsJson),
-        implicit_assumptions: safeJsonStringArray(implicitAssumptionsJson),
-        boundaries: safeJsonStringArray(boundariesJson)
+        domains,
+        tags,
+        core_mechanisms: coreMechanisms,
+        key_facts: keyFacts,
+        implicit_assumptions: implicitAssumptions,
+        boundaries
       })
 
     const sourceType = asString(raw.source_type).trim() || detectSourceType(sourceUrl)
     const updatedAt = asString(raw.updated_at).trim() || serverTime
 
+    if (!cardUpsertStmt) {
+      cardUpsertStmt = db.prepare(
+        `INSERT INTO kr_cards (
+           user_id, id, slug, card_path, title, source_type, source_url, normalized_source_url, author,
+           captured_at, digested_at, model, domains_json, tags_json, zpd_level,
+           user_note, one_liner, core_mechanisms_json, key_facts_json,
+           implicit_assumptions_json, boundaries_json, raw_excerpt, word_count,
+           fetch_method, related_count, conflict_count, feynman_count, search_text, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, id) DO UPDATE SET
+           slug = excluded.slug,
+           card_path = excluded.card_path,
+           title = excluded.title,
+           source_type = excluded.source_type,
+           source_url = excluded.source_url,
+           normalized_source_url = excluded.normalized_source_url,
+           author = excluded.author,
+           captured_at = excluded.captured_at,
+           digested_at = excluded.digested_at,
+           model = excluded.model,
+           domains_json = excluded.domains_json,
+           tags_json = excluded.tags_json,
+           zpd_level = excluded.zpd_level,
+           user_note = excluded.user_note,
+           one_liner = excluded.one_liner,
+           core_mechanisms_json = excluded.core_mechanisms_json,
+           key_facts_json = excluded.key_facts_json,
+           implicit_assumptions_json = excluded.implicit_assumptions_json,
+           boundaries_json = excluded.boundaries_json,
+           raw_excerpt = excluded.raw_excerpt,
+           word_count = excluded.word_count,
+           fetch_method = excluded.fetch_method,
+           related_count = excluded.related_count,
+           conflict_count = excluded.conflict_count,
+           feynman_count = excluded.feynman_count,
+           search_text = excluded.search_text,
+           updated_at = excluded.updated_at`
+      )
+    }
+
     writeStatements.push(
-      db
-        .prepare(
-          `INSERT INTO kr_cards (
-             user_id, id, slug, card_path, title, source_type, source_url, author,
-             captured_at, digested_at, model, domains_json, tags_json, zpd_level,
-             user_note, one_liner, core_mechanisms_json, key_facts_json,
-             implicit_assumptions_json, boundaries_json, raw_excerpt, word_count,
-             fetch_method, related_count, conflict_count, feynman_count, search_text, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(user_id, id) DO UPDATE SET
-             slug = excluded.slug,
-             card_path = excluded.card_path,
-             title = excluded.title,
-             source_type = excluded.source_type,
-             source_url = excluded.source_url,
-             author = excluded.author,
-             captured_at = excluded.captured_at,
-             digested_at = excluded.digested_at,
-             model = excluded.model,
-             domains_json = excluded.domains_json,
-             tags_json = excluded.tags_json,
-             zpd_level = excluded.zpd_level,
-             user_note = excluded.user_note,
-             one_liner = excluded.one_liner,
-             core_mechanisms_json = excluded.core_mechanisms_json,
-             key_facts_json = excluded.key_facts_json,
-             implicit_assumptions_json = excluded.implicit_assumptions_json,
-             boundaries_json = excluded.boundaries_json,
-             raw_excerpt = excluded.raw_excerpt,
-             word_count = excluded.word_count,
-             fetch_method = excluded.fetch_method,
-             related_count = excluded.related_count,
-             conflict_count = excluded.conflict_count,
-             feynman_count = excluded.feynman_count,
-             search_text = excluded.search_text,
-             updated_at = excluded.updated_at`
-        )
-        .bind(
-          userId,
-          id,
-          asString(raw.slug).trim(),
-          asString(raw.card_path).trim(),
-          title,
-          sourceType,
-          sourceUrl,
-          author,
-          asString(raw.captured_at).trim(),
-          asString(raw.digested_at).trim(),
-          asString(raw.model).trim(),
-          domainsJson,
-          tagsJson,
-          asString(raw.zpd_level).trim(),
-          userNote,
-          oneLiner,
-          coreMechanismsJson,
-          keyFactsJson,
-          implicitAssumptionsJson,
-          boundariesJson,
-          rawExcerpt,
-          asNonNegativeInt(raw.word_count, 0),
-          asString(raw.fetch_method).trim(),
-          asNonNegativeInt(raw.related_count, 0),
-          asNonNegativeInt(raw.conflict_count, 0),
-          asNonNegativeInt(raw.feynman_count, 0),
-          searchText,
-          updatedAt
-        )
+      cardUpsertStmt.bind(
+        userId,
+        id,
+        asString(raw.slug).trim(),
+        asString(raw.card_path).trim(),
+        title,
+        sourceType,
+        sourceUrl,
+        normalizedSourceUrl,
+        author,
+        asString(raw.captured_at).trim(),
+        asString(raw.digested_at).trim(),
+        asString(raw.model).trim(),
+        domainsJson,
+        tagsJson,
+        asString(raw.zpd_level).trim(),
+        userNote,
+        oneLiner,
+        coreMechanismsJson,
+        keyFactsJson,
+        implicitAssumptionsJson,
+        boundariesJson,
+        rawExcerpt,
+        asNonNegativeInt(raw.word_count, 0),
+        asString(raw.fetch_method).trim(),
+        asNonNegativeInt(raw.related_count, 0),
+        asNonNegativeInt(raw.conflict_count, 0),
+        asNonNegativeInt(raw.feynman_count, 0),
+        searchText,
+        updatedAt
+      )
     )
     upsertedCards++
   }
@@ -571,6 +818,7 @@ export async function pushKrSync(
     // LWW（按解析后的 UTC 时间戳严格大于才允许覆写，与 Track A 对称）：
     // 若云端已有 verdict_updated_at 且入站时间戳不严格晚于云端（含相等或为空），保留云端裁决
     const existing = existingRelations.get(relationKey)
+    const baselineVerdictUpdatedAt = existing?.verdict_updated_at ?? ''
 
     let finalVerdict: KrVerdict = incomingVerdict
     let finalVerdictUpdatedAt = incomingVerdictUpdatedAt
@@ -591,44 +839,56 @@ export async function pushKrSync(
     const reasonsJson = toJsonStringArray(raw.reasons_json ?? raw.reasons)
     const createdAt = asString(raw.created_at).trim() || serverTime
 
+    if (!relationUpsertStmt) {
+      // ON CONFLICT 加基线时间戳乐观锁：仅当库中 verdict_updated_at 仍等于预取基线时才更新裁决，
+      // 防止预取与批量落库窗口期内的并发 Web 端裁决被覆盖
+      relationUpsertStmt = db.prepare(
+        `INSERT INTO kr_relations (
+           user_id, relation_key, source_card_id, target_card_id, relation_type,
+           conflict_type, summary, reasons_json, reconciliation, transfer_domain,
+           transfer_action, verdict, verdict_updated_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, relation_key) DO UPDATE SET
+           source_card_id = excluded.source_card_id,
+           target_card_id = excluded.target_card_id,
+           relation_type = excluded.relation_type,
+           conflict_type = excluded.conflict_type,
+           summary = excluded.summary,
+           reasons_json = excluded.reasons_json,
+           reconciliation = excluded.reconciliation,
+           transfer_domain = excluded.transfer_domain,
+           transfer_action = excluded.transfer_action,
+           verdict = CASE
+             WHEN kr_relations.verdict_updated_at = ? THEN excluded.verdict
+             ELSE kr_relations.verdict
+           END,
+           verdict_updated_at = CASE
+             WHEN kr_relations.verdict_updated_at = ? THEN excluded.verdict_updated_at
+             ELSE kr_relations.verdict_updated_at
+           END,
+           created_at = CASE WHEN kr_relations.created_at != '' THEN kr_relations.created_at ELSE excluded.created_at END`
+      )
+    }
+
     writeStatements.push(
-      db
-        .prepare(
-          `INSERT INTO kr_relations (
-             user_id, relation_key, source_card_id, target_card_id, relation_type,
-             conflict_type, summary, reasons_json, reconciliation, transfer_domain,
-             transfer_action, verdict, verdict_updated_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(user_id, relation_key) DO UPDATE SET
-             source_card_id = excluded.source_card_id,
-             target_card_id = excluded.target_card_id,
-             relation_type = excluded.relation_type,
-             conflict_type = excluded.conflict_type,
-             summary = excluded.summary,
-             reasons_json = excluded.reasons_json,
-             reconciliation = excluded.reconciliation,
-             transfer_domain = excluded.transfer_domain,
-             transfer_action = excluded.transfer_action,
-             verdict = excluded.verdict,
-             verdict_updated_at = excluded.verdict_updated_at,
-             created_at = CASE WHEN kr_relations.created_at != '' THEN kr_relations.created_at ELSE excluded.created_at END`
-        )
-        .bind(
-          userId,
-          relationKey,
-          sourceCardId,
-          targetCardId,
-          relationTypeRaw,
-          conflictType,
-          asString(raw.summary).trim(),
-          reasonsJson,
-          asString(raw.reconciliation).trim(),
-          asString(raw.transfer_domain).trim(),
-          asString(raw.transfer_action).trim(),
-          finalVerdict,
-          finalVerdictUpdatedAt,
-          createdAt
-        )
+      relationUpsertStmt.bind(
+        userId,
+        relationKey,
+        sourceCardId,
+        targetCardId,
+        relationTypeRaw,
+        conflictType,
+        asString(raw.summary).trim(),
+        reasonsJson,
+        asString(raw.reconciliation).trim(),
+        asString(raw.transfer_domain).trim(),
+        asString(raw.transfer_action).trim(),
+        finalVerdict,
+        finalVerdictUpdatedAt,
+        createdAt,
+        baselineVerdictUpdatedAt,
+        baselineVerdictUpdatedAt
+      )
     )
     upsertedRelations++
   }
@@ -652,6 +912,7 @@ export async function pushKrSync(
     // LWW（按解析后的 UTC 时间戳严格大于才允许覆写，与 Track A 对称）：
     // 若云端已有 rating_updated_at 且入站时间戳不严格晚于云端（含相等或为空），保留云端复习进度
     const existing = existingFeynman.get(quizId)
+    const baselineRatingUpdatedAt = existing?.rating_updated_at ?? ''
 
     let finalAttempts = incomingAttempts
     let finalRating: '' | KrFeynmanRating = incomingRating
@@ -679,37 +940,56 @@ export async function pushKrSync(
     const rubricJson = toJsonStringArray(raw.rubric_json ?? raw.rubric)
     const createdAt = asString(raw.created_at).trim() || serverTime
 
+    if (!feynmanUpsertStmt) {
+      // ON CONFLICT 基线时间戳乐观锁：保护预取期间的并发 Web 端费曼自评不被覆盖
+      feynmanUpsertStmt = db.prepare(
+        `INSERT INTO kr_feynman_cards (
+           user_id, quiz_id, card_id, question, reference_answer, rubric_json,
+           attempts, last_rating, next_review_at, rating_updated_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, quiz_id) DO UPDATE SET
+           card_id = excluded.card_id,
+           question = excluded.question,
+           reference_answer = excluded.reference_answer,
+           rubric_json = excluded.rubric_json,
+           attempts = CASE
+             WHEN kr_feynman_cards.rating_updated_at = ? THEN excluded.attempts
+             ELSE kr_feynman_cards.attempts
+           END,
+           last_rating = CASE
+             WHEN kr_feynman_cards.rating_updated_at = ? THEN excluded.last_rating
+             ELSE kr_feynman_cards.last_rating
+           END,
+           next_review_at = CASE
+             WHEN kr_feynman_cards.rating_updated_at = ? THEN excluded.next_review_at
+             ELSE kr_feynman_cards.next_review_at
+           END,
+           rating_updated_at = CASE
+             WHEN kr_feynman_cards.rating_updated_at = ? THEN excluded.rating_updated_at
+             ELSE kr_feynman_cards.rating_updated_at
+           END,
+           created_at = CASE WHEN kr_feynman_cards.created_at != '' THEN kr_feynman_cards.created_at ELSE excluded.created_at END`
+      )
+    }
+
     writeStatements.push(
-      db
-        .prepare(
-          `INSERT INTO kr_feynman_cards (
-             user_id, quiz_id, card_id, question, reference_answer, rubric_json,
-             attempts, last_rating, next_review_at, rating_updated_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(user_id, quiz_id) DO UPDATE SET
-             card_id = excluded.card_id,
-             question = excluded.question,
-             reference_answer = excluded.reference_answer,
-             rubric_json = excluded.rubric_json,
-             attempts = excluded.attempts,
-             last_rating = excluded.last_rating,
-             next_review_at = excluded.next_review_at,
-             rating_updated_at = excluded.rating_updated_at,
-             created_at = CASE WHEN kr_feynman_cards.created_at != '' THEN kr_feynman_cards.created_at ELSE excluded.created_at END`
-        )
-        .bind(
-          userId,
-          quizId,
-          cardId,
-          asString(raw.question).trim(),
-          asString(raw.reference_answer).trim(),
-          rubricJson,
-          finalAttempts,
-          finalRating,
-          finalNextReviewAt,
-          finalRatingUpdatedAt,
-          createdAt
-        )
+      feynmanUpsertStmt.bind(
+        userId,
+        quizId,
+        cardId,
+        asString(raw.question).trim(),
+        asString(raw.reference_answer).trim(),
+        rubricJson,
+        finalAttempts,
+        finalRating,
+        finalNextReviewAt,
+        finalRatingUpdatedAt,
+        createdAt,
+        baselineRatingUpdatedAt,
+        baselineRatingUpdatedAt,
+        baselineRatingUpdatedAt,
+        baselineRatingUpdatedAt
+      )
     )
     upsertedFeynman++
   }
@@ -778,60 +1058,62 @@ export async function pushKrSync(
 
       const nextRetries = retries !== null ? retries : existing.retries
       if (existing.id > 0) {
+        if (!queueUpdateByIdStmt) {
+          queueUpdateByIdStmt = db.prepare(
+            `UPDATE kr_queue
+             SET status = ?,
+                 error_message = ?,
+                 retries = ?,
+                 card_id = CASE WHEN ? != '' THEN ? ELSE card_id END,
+                 title = CASE WHEN ? != '' THEN ? ELSE title END,
+                 collection_id = COALESCE(collection_id, ?),
+                 updated_at = ?
+             WHERE id = ? AND user_id = ?`
+          )
+        }
         writeStatements.push(
-          db
-            .prepare(
-              `UPDATE kr_queue
-               SET status = ?,
-                   error_message = ?,
-                   retries = ?,
-                   card_id = CASE WHEN ? != '' THEN ? ELSE card_id END,
-                   title = CASE WHEN ? != '' THEN ? ELSE title END,
-                   collection_id = COALESCE(collection_id, ?),
-                   updated_at = ?
-               WHERE id = ? AND user_id = ?`
-            )
-            .bind(
-              status,
-              errorMessage,
-              nextRetries,
-              cardId,
-              cardId,
-              title,
-              title,
-              effectiveCollectionId,
-              effectiveUpdatedAt,
-              existing.id,
-              userId
-            )
+          queueUpdateByIdStmt.bind(
+            status,
+            errorMessage,
+            nextRetries,
+            cardId,
+            cardId,
+            title,
+            title,
+            effectiveCollectionId,
+            effectiveUpdatedAt,
+            existing.id,
+            userId
+          )
         )
       } else {
+        if (!queueUpdateByUrlStmt) {
+          queueUpdateByUrlStmt = db.prepare(
+            `UPDATE kr_queue
+             SET status = ?,
+                 error_message = ?,
+                 retries = ?,
+                 card_id = CASE WHEN ? != '' THEN ? ELSE card_id END,
+                 title = CASE WHEN ? != '' THEN ? ELSE title END,
+                 collection_id = COALESCE(collection_id, ?),
+                 updated_at = ?
+             WHERE user_id = ? AND normalized_url = ?`
+          )
+        }
         writeStatements.push(
-          db
-            .prepare(
-              `UPDATE kr_queue
-               SET status = ?,
-                   error_message = ?,
-                   retries = ?,
-                   card_id = CASE WHEN ? != '' THEN ? ELSE card_id END,
-                   title = CASE WHEN ? != '' THEN ? ELSE title END,
-                   collection_id = COALESCE(collection_id, ?),
-                   updated_at = ?
-               WHERE user_id = ? AND normalized_url = ?`
-            )
-            .bind(
-              status,
-              errorMessage,
-              nextRetries,
-              cardId,
-              cardId,
-              title,
-              title,
-              effectiveCollectionId,
-              effectiveUpdatedAt,
-              userId,
-              existing.normalized_url
-            )
+          queueUpdateByUrlStmt.bind(
+            status,
+            errorMessage,
+            nextRetries,
+            cardId,
+            cardId,
+            title,
+            title,
+            effectiveCollectionId,
+            effectiveUpdatedAt,
+            userId,
+            existing.normalized_url
+          )
         )
       }
       existing.status = status
@@ -847,37 +1129,38 @@ export async function pushKrSync(
       const createdAt = asString(raw.created_at).trim() || updatedAt
       const initialRetries = retries !== null ? retries : 0
 
+      if (!queueInsertStmt) {
+        queueInsertStmt = db.prepare(
+          `INSERT INTO kr_queue (
+             user_id, url, normalized_url, source_type, user_note, title,
+             status, error_message, retries, card_id, collection_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, normalized_url) DO UPDATE SET
+             status = excluded.status,
+             error_message = excluded.error_message,
+             retries = excluded.retries,
+             card_id = CASE WHEN excluded.card_id != '' THEN excluded.card_id ELSE kr_queue.card_id END,
+             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE kr_queue.title END,
+             collection_id = COALESCE(kr_queue.collection_id, excluded.collection_id),
+             updated_at = excluded.updated_at`
+        )
+      }
       writeStatements.push(
-        db
-          .prepare(
-            `INSERT INTO kr_queue (
-               user_id, url, normalized_url, source_type, user_note, title,
-               status, error_message, retries, card_id, collection_id, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(user_id, normalized_url) DO UPDATE SET
-               status = excluded.status,
-               error_message = excluded.error_message,
-               retries = excluded.retries,
-               card_id = CASE WHEN excluded.card_id != '' THEN excluded.card_id ELSE kr_queue.card_id END,
-               title = CASE WHEN excluded.title != '' THEN excluded.title ELSE kr_queue.title END,
-               collection_id = COALESCE(kr_queue.collection_id, excluded.collection_id),
-               updated_at = excluded.updated_at`
-          )
-          .bind(
-            userId,
-            rawUrl,
-            normalizedUrl,
-            sourceType,
-            userNote,
-            title,
-            status,
-            errorMessage,
-            initialRetries,
-            cardId,
-            validCollectionId,
-            createdAt,
-            updatedAt
-          )
+        queueInsertStmt.bind(
+          userId,
+          rawUrl,
+          normalizedUrl,
+          sourceType,
+          userNote,
+          title,
+          status,
+          errorMessage,
+          initialRetries,
+          cardId,
+          validCollectionId,
+          createdAt,
+          updatedAt
+        )
       )
       existingQueueByNormUrl.set(normalizedUrl, {
         id: -1,
@@ -894,12 +1177,18 @@ export async function pushKrSync(
 
     if (status === 'done' && effectiveCollectionId && !markedReadCollections.has(effectiveCollectionId)) {
       markedReadCollections.add(effectiveCollectionId)
-      writeStatements.push(
-        db
-          .prepare('UPDATE collections SET is_read = 1 WHERE id = ? AND user_id = ?')
-          .bind(effectiveCollectionId, userId)
-      )
+      if (!collectionReadStmt) {
+        collectionReadStmt = db.prepare('UPDATE collections SET is_read = 1 WHERE id = ? AND user_id = ?')
+      }
+      writeStatements.push(collectionReadStmt.bind(effectiveCollectionId, userId))
     }
+  }
+
+  // 写语句上限按业务数据语句计（在追加末尾 1 条 kr_sync_state 元数据 upsert 前校验，避免恰好 1000 条有效数据误报 413）
+  if (writeStatements.length > KR_SYNC_MAX_WRITE_STATEMENTS) {
+    throw new KrSyncLimitError(
+      `单次同步写语句数超限（${writeStatements.length} > ${KR_SYNC_MAX_WRITE_STATEMENTS}），请分批推送`
+    )
   }
 
   const macHeartbeatAt = asString(payload.heartbeat_at).trim() || serverTime
@@ -965,10 +1254,11 @@ export async function getKrOverview(
       .prepare('SELECT attempts, last_rating, next_review_at FROM kr_feynman_cards WHERE user_id = ?')
       .bind(userId)
       .all<{ attempts: number; last_rating: string; next_review_at: string }>(),
+    // 使用 SQL GROUP BY status 聚合队列计数，避免全表拉回 Worker
     db
-      .prepare('SELECT status FROM kr_queue WHERE user_id = ?')
+      .prepare('SELECT status, COUNT(*) AS cnt FROM kr_queue WHERE user_id = ? GROUP BY status')
       .bind(userId)
-      .all<{ status: KrQueueStatus }>(),
+      .all<{ status: KrQueueStatus; cnt: number }>(),
     getSyncState(db, userId)
   ])
 
@@ -993,16 +1283,16 @@ export async function getKrOverview(
   const feynmanList = feynmanRes.results || []
   const dueFeynman = feynmanList.filter((f) => isFeynmanDue(f, nowMs)).length
 
-  const queueList = queueRes.results || []
   let queued = 0
   let processing = 0
   let done = 0
   let failed = 0
-  for (const q of queueList) {
-    if (q.status === 'queued') queued++
-    else if (q.status === 'fetching' || q.status === 'digesting') processing++
-    else if (q.status === 'done') done++
-    else if (q.status === 'failed') failed++
+  for (const q of queueRes.results || []) {
+    const cnt = Number(q.cnt || 0)
+    if (q.status === 'queued') queued += cnt
+    else if (q.status === 'fetching' || q.status === 'digesting') processing += cnt
+    else if (q.status === 'done') done += cnt
+    else if (q.status === 'failed') failed += cnt
   }
 
   const domains = [...domainCounts.entries()]
@@ -1046,40 +1336,183 @@ export async function listKrCards(
   query: ListCardsQuery,
   nowMs: number = Date.now()
 ) {
-  const [cardsRes, validConflictsRes] = await Promise.all([
-    db
-      .prepare('SELECT * FROM kr_cards WHERE user_id = ? ORDER BY digested_at DESC, updated_at DESC, id DESC')
-      .bind(userId)
-      .all<KrCardDbRow>(),
-    db
-      .prepare(
-        `SELECT r.source_card_id, r.target_card_id, r.verdict
-         FROM kr_relations r
-         INNER JOIN kr_cards s ON s.user_id = r.user_id AND s.id = r.source_card_id
-         INNER JOIN kr_cards t ON t.user_id = r.user_id AND t.id = r.target_card_id
-         WHERE r.user_id = ? AND r.relation_type = 'conflict'`
-      )
-      .bind(userId)
-      .all<{ source_card_id: string; target_card_id: string; verdict: KrVerdict }>()
-  ])
-
-  const activeConflictByCard = new Map<string, number>()
-  const totalConflictByCard = new Map<string, number>()
-  for (const r of validConflictsRes.results || []) {
-    totalConflictByCard.set(r.source_card_id, (totalConflictByCard.get(r.source_card_id) || 0) + 1)
-    totalConflictByCard.set(r.target_card_id, (totalConflictByCard.get(r.target_card_id) || 0) + 1)
-    if (r.verdict === 'pending') {
-      activeConflictByCard.set(r.source_card_id, (activeConflictByCard.get(r.source_card_id) || 0) + 1)
-      activeConflictByCard.set(r.target_card_id, (activeConflictByCard.get(r.target_card_id) || 0) + 1)
-    }
-  }
-
   const terms = tokenizeSearchQuery(query.q || '')
-  const domainFilter = new Set((query.domains || []).map((d) => d.trim().toLowerCase()).filter(Boolean))
-  const platformFilter = new Set((query.platforms || []).map((p) => p.trim().toLowerCase()).filter(Boolean))
+  const domainFilters = [
+    ...new Set((query.domains || []).map((d) => d.trim().toLowerCase()).filter(Boolean))
+  ].slice(0, MAX_SQL_FILTER_FACETS)
+  const platformFilters = [
+    ...new Set((query.platforms || []).map((p) => p.trim().toLowerCase()).filter(Boolean))
+  ].slice(0, MAX_SQL_FILTER_FACETS)
+
   const minDaysMs = query.days && query.days > 0 ? nowMs - query.days * 24 * 60 * 60 * 1000 : null
   const fromMs = query.date_from ? parseUtcTimestampMs(`${query.date_from}T00:00:00Z`) : null
   const toMs = query.date_to ? parseUtcTimestampMs(`${query.date_to}T23:59:59.999Z`) : null
+  const effectiveMinMs =
+    minDaysMs !== null && fromMs !== null
+      ? Math.max(minDaysMs, fromMs)
+      : (minDaysMs ?? fromMs)
+
+  // 将 source_type、domain、日期区间、conflicts_only、LIKE 关键词粗筛全部下推到 SQL，
+  // 排除大字段 raw_excerpt，并先完成分页再对当前页做精排与 <mark> 高亮
+  const whereClauses: string[] = ['user_id = ?']
+  const whereParams: unknown[] = [userId]
+
+  if (platformFilters.length > 0) {
+    whereClauses.push(`LOWER(source_type) IN (${platformFilters.map(() => '?').join(', ')})`)
+    whereParams.push(...platformFilters)
+  }
+
+  if (domainFilters.length > 0) {
+    whereClauses.push(
+      `json_valid(domains_json) AND EXISTS (
+        SELECT 1 FROM json_each(domains_json)
+        WHERE LOWER(CAST(value AS TEXT)) IN (${domainFilters.map(() => '?').join(', ')})
+      )`
+    )
+    whereParams.push(...domainFilters)
+  }
+
+  // 统一使用 SQLite julianday(...) 解析 digested_at / updated_at（兼容 +08:00 偏移、纯日期 YYYY-MM-DD、空格分隔时间，
+  // 无效或空时间戳兜底为 0），避免原始字符串比较导致时区/格式漏筛与排序错位
+  const cardTsJulianExpr =
+    "COALESCE(julianday(NULLIF(digested_at, '')), julianday(NULLIF(updated_at, '')), 0)"
+
+  if (effectiveMinMs !== null) {
+    whereClauses.push(`${cardTsJulianExpr} >= julianday(?)`)
+    whereParams.push(new Date(effectiveMinMs).toISOString())
+  }
+
+  if (toMs !== null) {
+    whereClauses.push(`${cardTsJulianExpr} < julianday(?)`)
+    whereParams.push(new Date(toMs + 1).toISOString())
+  }
+
+  if (query.conflicts_only) {
+    whereClauses.push(
+      `EXISTS (
+        SELECT 1
+        FROM kr_relations r
+        INNER JOIN kr_cards s ON s.user_id = r.user_id AND s.id = r.source_card_id
+        INNER JOIN kr_cards t ON t.user_id = r.user_id AND t.id = r.target_card_id
+        WHERE r.user_id = kr_cards.user_id
+          AND r.relation_type = 'conflict'
+          AND (r.source_card_id = kr_cards.id OR r.target_card_id = kr_cards.id)
+      )`
+    )
+  }
+
+  for (const rawTerm of terms) {
+    const pattern = `%${escapeSqlLike(rawTerm.toLowerCase())}%`
+    whereClauses.push(
+      "LOWER(CASE WHEN search_text != '' THEN search_text ELSE title || ' ' || one_liner || ' ' || domains_json || ' ' || tags_json END) LIKE ? ESCAPE '\\'"
+    )
+    whereParams.push(pattern)
+  }
+
+  const whereSql = whereClauses.join(' AND ')
+  const sortMode = query.sort || (terms.length > 0 ? 'relevance' : 'recent')
+  const limit = Math.min(Math.max(query.limit ?? 30, 1), 100)
+  const offset = Math.max(query.offset ?? 0, 0)
+
+  const orderParams: unknown[] = []
+  let orderSql = `${cardTsJulianExpr} DESC, id DESC`
+  if (sortMode === 'conflicts') {
+    orderSql = `(
+      SELECT COUNT(*)
+      FROM kr_relations r
+      INNER JOIN kr_cards s ON s.user_id = r.user_id AND s.id = r.source_card_id
+      INNER JOIN kr_cards t ON t.user_id = r.user_id AND t.id = r.target_card_id
+      WHERE r.user_id = kr_cards.user_id
+        AND r.relation_type = 'conflict'
+        AND r.verdict = 'pending'
+        AND (r.source_card_id = kr_cards.id OR r.target_card_id = kr_cards.id)
+    ) DESC, (
+      SELECT COUNT(*)
+      FROM kr_relations r
+      INNER JOIN kr_cards s ON s.user_id = r.user_id AND s.id = r.source_card_id
+      INNER JOIN kr_cards t ON t.user_id = r.user_id AND t.id = r.target_card_id
+      WHERE r.user_id = kr_cards.user_id
+        AND r.relation_type = 'conflict'
+        AND (r.source_card_id = kr_cards.id OR r.target_card_id = kr_cards.id)
+    ) DESC, ${cardTsJulianExpr} DESC, id DESC`
+  } else if (sortMode === 'relevance' && terms.length > 0) {
+    const scoreTerms = terms.slice(0, MAX_SQL_RELEVANCE_TERMS)
+    const scoreExprs: string[] = []
+    for (const t of scoreTerms) {
+      const pattern = `%${escapeSqlLike(t.toLowerCase())}%`
+      scoreExprs.push("(CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 10 ELSE 0 END)")
+      orderParams.push(pattern)
+      scoreExprs.push("(CASE WHEN LOWER(one_liner) LIKE ? ESCAPE '\\' THEN 6 ELSE 0 END)")
+      orderParams.push(pattern)
+    }
+    orderSql = `(${scoreExprs.join(' + ')}) DESC, ${cardTsJulianExpr} DESC, id DESC`
+  }
+
+  // 无检索词时连 search_text 也一并排除；有检索词时仅取 search_text 供当前页片段高亮，始终排除 raw_excerpt
+  const selectCols = terms.length > 0 ? `${KR_CARD_LIST_COLUMNS}, search_text` : KR_CARD_LIST_COLUMNS
+
+  const [countRow, pageRes] = await Promise.all([
+    db
+      .prepare(`SELECT COUNT(*) AS total FROM kr_cards WHERE ${whereSql}`)
+      .bind(...whereParams)
+      .first<{ total: number }>(),
+    db
+      .prepare(`SELECT ${selectCols} FROM kr_cards WHERE ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`)
+      .bind(...whereParams, ...orderParams, limit, offset)
+      .all<KrCardListDbRow>()
+  ])
+
+  const pageRows = pageRes.results || []
+  const pageIds = pageRows.map((r) => r.id)
+
+  // 仅查询当前页卡片涉及的冲突计数（每片 45 个 id -> 1 + 45*2 = 91 <= 100 参数）
+  const activeConflictByCard = new Map<string, number>()
+  const totalConflictByCard = new Map<string, number>()
+  if (pageIds.length > 0) {
+    const pageIdSet = new Set(pageIds)
+    const conflictChunks = chunkArray(pageIds, 45)
+    const settledConflicts = await Promise.all(
+      conflictChunks.map((chunk) => {
+        const ph = chunk.map(() => '?').join(', ')
+        return db
+          .prepare(
+            `SELECT r.relation_key, r.source_card_id, r.target_card_id, r.verdict
+             FROM kr_relations r
+             INNER JOIN kr_cards s ON s.user_id = r.user_id AND s.id = r.source_card_id
+             INNER JOIN kr_cards t ON t.user_id = r.user_id AND t.id = r.target_card_id
+             WHERE r.user_id = ? AND r.relation_type = 'conflict'
+               AND (r.source_card_id IN (${ph}) OR r.target_card_id IN (${ph}))`
+          )
+          .bind(userId, ...chunk, ...chunk)
+          .all<{ relation_key: string; source_card_id: string; target_card_id: string; verdict: KrVerdict }>()
+      })
+    )
+    const seenRelKeys = new Set<string>()
+    for (const res of settledConflicts) {
+      for (const r of res.results || []) {
+        if (seenRelKeys.has(r.relation_key)) continue
+        seenRelKeys.add(r.relation_key)
+        if (pageIdSet.has(r.source_card_id)) {
+          totalConflictByCard.set(r.source_card_id, (totalConflictByCard.get(r.source_card_id) || 0) + 1)
+          if (r.verdict === 'pending') {
+            activeConflictByCard.set(
+              r.source_card_id,
+              (activeConflictByCard.get(r.source_card_id) || 0) + 1
+            )
+          }
+        }
+        if (pageIdSet.has(r.target_card_id)) {
+          totalConflictByCard.set(r.target_card_id, (totalConflictByCard.get(r.target_card_id) || 0) + 1)
+          if (r.verdict === 'pending') {
+            activeConflictByCard.set(
+              r.target_card_id,
+              (activeConflictByCard.get(r.target_card_id) || 0) + 1
+            )
+          }
+        }
+      }
+    }
+  }
 
   interface ScoredEntry {
     card: KrCardDto
@@ -1087,29 +1520,16 @@ export async function listKrCards(
     sortTs: number
   }
 
-  const matched: ScoredEntry[] = []
-  for (const row of cardsRes.results || []) {
+  const scored: ScoredEntry[] = []
+  for (const row of pageRows) {
     const activeConflicts = activeConflictByCard.get(row.id) || 0
     const liveConflicts = totalConflictByCard.get(row.id) || 0
     const dto = mapCardRow(row, activeConflicts)
     dto.conflict_count = Math.max(liveConflicts, activeConflicts)
 
-    if (query.conflicts_only && liveConflicts === 0) continue
-
-    if (platformFilter.size > 0 && !platformFilter.has(dto.source_type.toLowerCase())) continue
-
-    if (domainFilter.size > 0) {
-      const hasDomain = dto.domains.some((d) => domainFilter.has(d.toLowerCase()))
-      if (!hasDomain) continue
-    }
-
-    const cardTs = parseUtcTimestampMs(dto.digested_at || dto.updated_at) ?? 0
-    if (minDaysMs !== null && cardTs < minDaysMs) continue
-    if (fromMs !== null && cardTs < fromMs) continue
-    if (toMs !== null && cardTs > toMs) continue
-
-    const haystack = row.search_text || `${dto.title}\n${dto.one_liner}\n${dto.domains.join(' ')}\n${dto.tags.join(' ')}`
-    if (!matchesAllTerms(haystack, terms)) continue
+    const cardTs = parseUtcTimestampMs(dto.digested_at) ?? parseUtcTimestampMs(dto.updated_at) ?? 0
+    const haystack =
+      row.search_text || `${dto.title}\n${dto.one_liner}\n${dto.domains.join(' ')}\n${dto.tags.join(' ')}`
 
     dto.title_highlight = highlightPlainText(dto.title, terms)
     const snippetSource =
@@ -1127,11 +1547,10 @@ export async function listKrCards(
       terms
     )
 
-    matched.push({ card: dto, score, sortTs: cardTs })
+    scored.push({ card: dto, score, sortTs: cardTs })
   }
 
-  const sortMode = query.sort || (terms.length > 0 ? 'relevance' : 'recent')
-  matched.sort((a, b) => {
+  scored.sort((a, b) => {
     if (sortMode === 'relevance') {
       if (b.score !== a.score) return b.score - a.score
       return b.sortTs - a.sortTs
@@ -1148,16 +1567,41 @@ export async function listKrCards(
     return b.sortTs - a.sortTs
   })
 
-  const limit = Math.min(Math.max(query.limit ?? 30, 1), 100)
-  const offset = Math.max(query.offset ?? 0, 0)
-  const paged = matched.slice(offset, offset + limit).map((m) => m.card)
-
   return {
-    total: matched.length,
+    total: Number(countRow?.total || 0),
     limit,
     offset,
-    cards: paged
+    cards: scored.map((m) => m.card)
   }
+}
+
+async function fetchCardMapByIds(
+  db: KrDb,
+  userId: number | string,
+  cardIds: string[]
+): Promise<Map<string, KrCardDto>> {
+  const cardMap = new Map<string, KrCardDto>()
+  if (cardIds.length === 0) return cardMap
+  const chunks = chunkArray(cardIds, KR_D1_IN_CHUNK_SIZE)
+  const settled = await Promise.all(
+    chunks.map((chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ')
+      return db
+        .prepare(
+          `SELECT ${KR_CARD_LIST_COLUMNS}
+           FROM kr_cards
+           WHERE user_id = ? AND id IN (${placeholders})`
+        )
+        .bind(userId, ...chunk)
+        .all<KrCardListDbRow>()
+    })
+  )
+  for (const res of settled) {
+    for (const row of res.results || []) {
+      cardMap.set(row.id, mapCardRow(row))
+    }
+  }
+  return cardMap
 }
 
 export async function getKrCardDetail(db: KrDb, userId: number | string, cardId: string) {
@@ -1193,23 +1637,8 @@ export async function getKrCardDetail(db: KrDb, userId: number | string, cardId:
     if (r.target_card_id && r.target_card_id !== cardId) peerIds.add(r.target_card_id)
   }
 
-  // Cloudflare D1 单条 SQL 绑定参数硬上限为 100，按每批 <= 90 分片查询（1 个 user_id + 最多 90 个 id）
-  const PEER_CHUNK_SIZE = 90
-  const peerMap = new Map<string, KrCardDto>()
-  if (peerIds.size > 0) {
-    const ids = [...peerIds]
-    for (let i = 0; i < ids.length; i += PEER_CHUNK_SIZE) {
-      const chunk = ids.slice(i, i + PEER_CHUNK_SIZE)
-      const placeholders = chunk.map(() => '?').join(',')
-      const peers = await db
-        .prepare(`SELECT * FROM kr_cards WHERE user_id = ? AND id IN (${placeholders})`)
-        .bind(userId, ...chunk)
-        .all<KrCardDbRow>()
-      for (const p of peers.results || []) {
-        peerMap.set(p.id, mapCardRow(p))
-      }
-    }
-  }
+  // 按 90 分片并发查询关联 peer 卡片且排除 raw_excerpt / search_text 大字段
+  const peerMap = await fetchCardMapByIds(db, userId, [...peerIds])
 
   const activeConflicts = relRows.filter(
     (r) =>
@@ -1277,20 +1706,22 @@ export async function listKrConflictsAndRelations(
   userId: number | string,
   verdictFilter?: string
 ) {
-  const [relRes, cardsRes] = await Promise.all([
-    db
-      .prepare('SELECT * FROM kr_relations WHERE user_id = ? ORDER BY created_at DESC')
-      .bind(userId)
-      .all<KrRelationDbRow>(),
-    db.prepare('SELECT * FROM kr_cards WHERE user_id = ?').bind(userId).all<KrCardDbRow>()
-  ])
+  const relRes = await db
+    .prepare('SELECT * FROM kr_relations WHERE user_id = ? ORDER BY created_at DESC')
+    .bind(userId)
+    .all<KrRelationDbRow>()
 
-  const cardMap = new Map<string, KrCardDto>()
-  for (const c of cardsRes.results || []) {
-    cardMap.set(c.id, mapCardRow(c))
+  const relRows = relRes.results || []
+  const referencedCardIds = new Set<string>()
+  for (const r of relRows) {
+    if (r.source_card_id) referencedCardIds.add(r.source_card_id)
+    if (r.target_card_id) referencedCardIds.add(r.target_card_id)
   }
 
-  const allValid = (relRes.results || [])
+  // 仅查询 kr_relations 实际引用的 card_id 集合，并排除 raw_excerpt / search_text
+  const cardMap = await fetchCardMapByIds(db, userId, [...referencedCardIds])
+
+  const allValid = relRows
     .map((r) => {
       const sourceCard = cardMap.get(r.source_card_id)
       if (!sourceCard) return null
@@ -1607,12 +2038,34 @@ export async function enqueueKrUrl(
     }
   }
 
-  // 同时检查是否已直接同步入库 kr_cards（即便未经过云端队列）
-  const cardsRes = await db
-    .prepare('SELECT id, source_url FROM kr_cards WHERE user_id = ? AND source_url != \'\'')
+  // O(1) 索引查重（0007_p1_indexes.sql: idx_kr_cards_user_norm_url）
+  const indexedCard = await db
+    .prepare(
+      `SELECT id FROM kr_cards
+       WHERE user_id = ? AND normalized_source_url = ?
+       LIMIT 1`
+    )
+    .bind(userId, normalizedUrl)
+    .first<{ id: string }>()
+  if (indexedCard) {
+    return {
+      ok: false,
+      status: 409,
+      error: '该链接已生成知识卡',
+      card_id: indexedCard.id,
+      queue_status: 'done'
+    }
+  }
+
+  // 兼容 0007 迁移前存量空 normalized_source_url 行（同样命中 (user_id, normalized_source_url) 索引）
+  const legacyCardsRes = await db
+    .prepare(
+      `SELECT id, source_url FROM kr_cards
+       WHERE user_id = ? AND normalized_source_url = '' AND source_url != ''`
+    )
     .bind(userId)
     .all<{ id: string; source_url: string }>()
-  for (const c of cardsRes.results || []) {
+  for (const c of legacyCardsRes.results || []) {
     if (normalizeUrl(c.source_url) === normalizedUrl) {
       return {
         ok: false,

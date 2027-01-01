@@ -1,4 +1,4 @@
-import { verifyPassword, hashPassword, signJwt, sessionCookie, json } from '../../lib/auth.ts'
+import { verifyPassword, hashPassword, signJwt, sessionCookie, json, readJsonObject } from '../../lib/auth.ts'
 import { checkAttempt, recordFailure, resetAttempts, PASSWORD_RATE_LIMIT } from '../../lib/rateLimit.ts'
 
 export async function onRequestPost(context: HandlerContext): Promise<Response> {
@@ -6,12 +6,8 @@ export async function onRequestPost(context: HandlerContext): Promise<Response> 
   const userId = context.data.user.sub
   const username = context.data.user.username
 
-  let body: Record<string, unknown>
-  try {
-    body = await request.json()
-  } catch {
-    return json({ error: 'invalid json body' }, 400)
-  }
+  const body = await readJsonObject(request)
+  if (!body) return json({ error: 'invalid json body' }, 400)
 
   const currentPassword = String(body.currentPassword || '')
   const newPassword = String(body.newPassword || '')

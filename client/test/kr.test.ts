@@ -27,7 +27,10 @@ import {
   type KrDbStatement
 } from '../functions/lib/kr.ts'
 import {
+  KR_PREFETCH_IN_LIMIT,
   KR_SYNC_BATCH_SIZE,
+  KR_SYNC_MAX_ITEMS,
+  KrSyncLimitError,
   enqueueKrUrl,
   getKrCardDetail,
   getKrOverview,
@@ -40,15 +43,24 @@ import {
   retryKrQueueItem,
   updateRelationVerdict
 } from '../functions/lib/krService.ts'
-import { parseHighlightSegments, safeHttpHref } from '../src/utils/krClient.ts'
+import { onRequestPost as krSyncPushPost } from '../functions/api/kr/sync/push.ts'
+import {
+  KR_QUEUE_STALE_MS,
+  canRetryQueueItem,
+  isStaleProcessingQueueItem,
+  parseHighlightSegments,
+  safeHttpHref
+} from '../src/utils/krClient.ts'
 
 interface SqliteD1Stats {
+  prepareCalls: number
   firstCalls: number
   allCalls: number
   runCalls: number
   batchCalls: number
   batchSizes: number[]
   totalRoundTrips: number
+  preparedSqls: string[]
   reset(): void
 }
 
@@ -68,25 +80,30 @@ function createSqliteD1(options: { enableBatch?: boolean } = {}): {
     '0003_features.sql',
     '0004_security.sql',
     '0005_v03_upgrade.sql',
-    '0006_knowledge_ruminator.sql'
+    '0006_knowledge_ruminator.sql',
+    '0007_p1_indexes.sql'
   ]) {
     raw.exec(readFileSync(resolve(migrationsDir, file), 'utf8'))
   }
 
   const stats: SqliteD1Stats = {
+    prepareCalls: 0,
     firstCalls: 0,
     allCalls: 0,
     runCalls: 0,
     batchCalls: 0,
     batchSizes: [],
     totalRoundTrips: 0,
+    preparedSqls: [],
     reset() {
+      this.prepareCalls = 0
       this.firstCalls = 0
       this.allCalls = 0
       this.runCalls = 0
       this.batchCalls = 0
       this.batchSizes = []
       this.totalRoundTrips = 0
+      this.preparedSqls = []
     }
   }
 
@@ -129,6 +146,8 @@ function createSqliteD1(options: { enableBatch?: boolean } = {}): {
 
   const db: KrDb = {
     prepare(sql: string) {
+      stats.prepareCalls++
+      stats.preparedSqls.push(sql)
       return makePrepared(sql)
     }
   }
@@ -212,6 +231,7 @@ test('0006_knowledge_ruminator.sql creates 5 tables, indexes, FKs, and zero FTS5
   assert.deepEqual(indexes.map((i) => i.name), [
     'idx_kr_cards_digested',
     'idx_kr_cards_source_digested',
+    'idx_kr_cards_user_norm_url',
     'idx_kr_feynman_card',
     'idx_kr_queue_user_status',
     'idx_kr_relations_type'
@@ -2004,4 +2024,529 @@ test('pushKrSync chunks writes beyond KR_SYNC_BATCH_SIZE and falls back to seque
       .get() as { attempts: number; last_rating: string })
   }
   assert.deepEqual(fbQuiz, { attempts: 1, last_rating: 'fuzzy' })
+})
+
+// ============================================================
+// 11. P1 深度加固回归：0007 迁移 / 精确预取 / 上限 413 / 乐观锁 / 读链路 / 卡死重试 / 诚实错误态
+// ============================================================
+
+test('0007_p1_indexes.sql adds normalized_source_url & auth_attempts index and accelerates enqueueKrUrl dedup with legacy fallback', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  // 验证 0007 列与索引存在
+  const cardCols = raw.prepare('PRAGMA table_info(kr_cards)').all() as { name: string }[]
+  assert.ok(cardCols.some((c) => c.name === 'normalized_source_url'))
+
+  const authIdx = raw
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_auth_attempts_window'")
+    .get() as { name: string } | undefined
+  assert.equal(authIdx?.name, 'idx_auth_attempts_window')
+
+  // 验证 EXPLAIN QUERY PLAN 命中索引
+  const cardPlan = raw
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT id FROM kr_cards WHERE user_id = 1 AND normalized_source_url = 'https://example.com/a' LIMIT 1"
+    )
+    .all() as { detail: string }[]
+  assert.ok(cardPlan.some((p) => p.detail.includes('idx_kr_cards_user_norm_url')))
+
+  const authPlan = raw
+    .prepare('EXPLAIN QUERY PLAN DELETE FROM auth_attempts WHERE window_started_at < 1000')
+    .all() as { detail: string }[]
+  assert.ok(authPlan.some((p) => p.detail.includes('idx_auth_attempts_window')))
+
+  // 1) 通过 pushKrSync 入库的卡片自动写入 normalized_source_url -> O(1) 索引查重命中 409
+  await pushKrSync(db, 1, {
+    cards: [
+      {
+        id: 'card-indexed',
+        title: 'Indexed Card',
+        source_url: 'https://twitter.com/OpenAI/status/999?utm_source=test'
+      }
+    ]
+  })
+  const savedNorm = raw
+    .prepare("SELECT normalized_source_url FROM kr_cards WHERE user_id = 1 AND id = 'card-indexed'")
+    .get() as { normalized_source_url: string }
+  assert.equal(savedNorm.normalized_source_url, 'https://x.com/OpenAI/status/999')
+
+  const dupIndexed = await enqueueKrUrl(db, 1, { url: 'https://mobile.x.com/OpenAI/status/999' })
+  assert.equal(dupIndexed.ok, false)
+  if (!dupIndexed.ok) {
+    assert.equal(dupIndexed.status, 409)
+    assert.equal(dupIndexed.card_id, 'card-indexed')
+  }
+
+  // 2) 兼容 0007 迁移前存量 normalized_source_url='' 的旧行 -> 仍可查重命中 409
+  raw.exec(`
+    INSERT INTO kr_cards (user_id, id, title, source_url, normalized_source_url, updated_at)
+    VALUES (1, 'card-legacy', 'Legacy Card', 'https://youtu.be/abcXYZ123?si=track', '', '2026-12-20T00:00:00Z');
+  `)
+  const dupLegacy = await enqueueKrUrl(db, 1, { url: 'https://www.youtube.com/watch?v=abcXYZ123' })
+  assert.equal(dupLegacy.ok, false)
+  if (!dupLegacy.ok) {
+    assert.equal(dupLegacy.status, 409)
+    assert.equal(dupLegacy.card_id, 'card-legacy')
+  }
+})
+
+test('pushKrSync uses 90-chunked IN prefetch for <=270 keys, falls back above 270, reuses prepare(), and rejects >KR_SYNC_MAX_ITEMS with 413', async () => {
+  const { db, raw, stats } = createSqliteD1({ enableBatch: true })
+  seedUsers(raw)
+
+  // 建 95 条收藏用于验证 >90 分片预取（不触发 D1 100 参数异常）
+  for (let i = 1; i <= 95; i++) {
+    raw
+      .prepare('INSERT INTO collections (id, user_id, href, title, is_read) VALUES (?, 1, ?, ?, 0)')
+      .run(i, `https://example.com/col/${i}`, `Col ${i}`)
+  }
+
+  const cards = Array.from({ length: 20 }, (_, i) => ({
+    id: `c-${i + 1}`,
+    title: `Card ${i + 1}`,
+    domains: ['工程'],
+    tags: ['性能']
+  }))
+  const relations = Array.from({ length: 95 }, (_, i) => ({
+    relation_key: `c-1|c-2|complement|${i}`,
+    source_card_id: 'c-1',
+    target_card_id: 'c-2',
+    relation_type: 'complement',
+    summary: `Rel ${i}`
+  }))
+  const feynmanCards = Array.from({ length: 95 }, (_, i) => ({
+    quiz_id: `q-${i + 1}`,
+    card_id: 'c-1',
+    question: `Q ${i + 1}`,
+    reference_answer: `A ${i + 1}`
+  }))
+  const queueUpdates = Array.from({ length: 95 }, (_, i) => ({
+    url: `https://example.com/col/${i + 1}`,
+    status: 'done',
+    card_id: 'c-1',
+    collection_id: i + 1
+  }))
+
+  stats.reset()
+  const res = await pushKrSync(db, 1, {
+    cards,
+    relations,
+    feynman_cards: feynmanCards,
+    queue_updates: queueUpdates
+  })
+  assert.equal(res.upserted_cards, 20)
+  assert.equal(res.upserted_relations, 95)
+  assert.equal(res.upserted_feynman, 95)
+  assert.equal(res.updated_queue, 95)
+
+  // 验证 95 条 key 走 90 分片 IN (...) 精确预取（而非全表扫描），且每类写 SQL 仅 prepare 1 次
+  const relPrefetchSqls = stats.preparedSqls.filter((s) => s.includes('FROM kr_relations'))
+  assert.equal(relPrefetchSqls.length, 2)
+  assert.ok(relPrefetchSqls.every((s) => s.includes('relation_key IN (')))
+
+  const feynmanPrefetchSqls = stats.preparedSqls.filter((s) => s.includes('FROM kr_feynman_cards'))
+  assert.equal(feynmanPrefetchSqls.length, 2)
+  assert.ok(feynmanPrefetchSqls.every((s) => s.includes('quiz_id IN (')))
+
+  const queuePrefetchSqls = stats.preparedSqls.filter((s) => s.includes('FROM kr_queue'))
+  assert.equal(queuePrefetchSqls.length, 2)
+  assert.ok(queuePrefetchSqls.every((s) => s.includes('normalized_url IN (')))
+
+  const cardInsertPrepares = stats.preparedSqls.filter((s) => s.includes('INSERT INTO kr_cards'))
+  const relInsertPrepares = stats.preparedSqls.filter((s) => s.includes('INSERT INTO kr_relations'))
+  const feynmanInsertPrepares = stats.preparedSqls.filter((s) => s.includes('INSERT INTO kr_feynman_cards'))
+  const queueInsertPrepares = stats.preparedSqls.filter((s) => s.includes('INSERT INTO kr_queue'))
+  const colUpdatePrepares = stats.preparedSqls.filter((s) => s.includes('UPDATE collections SET is_read = 1'))
+  assert.equal(cardInsertPrepares.length, 1, 'card upsert SQL should be prepared once outside loop')
+  assert.equal(relInsertPrepares.length, 1, 'relation upsert SQL should be prepared once outside loop')
+  assert.equal(feynmanInsertPrepares.length, 1, 'feynman upsert SQL should be prepared once outside loop')
+  assert.equal(queueInsertPrepares.length, 1, 'queue insert SQL should be prepared once outside loop')
+  assert.equal(colUpdatePrepares.length, 1, 'collection read SQL should be prepared once outside loop')
+
+  // >270 key 回退为按 user_id 单次全表预取
+  stats.reset()
+  const manyRelations = Array.from({ length: KR_PREFETCH_IN_LIMIT + 5 }, (_, i) => ({
+    relation_key: `c-1|c-2|complement|many-${i}`,
+    source_card_id: 'c-1',
+    target_card_id: 'c-2',
+    relation_type: 'complement'
+  }))
+  await pushKrSync(db, 1, { relations: manyRelations })
+  const fallbackPrefetchSqls = stats.preparedSqls.filter((s) => s.includes('FROM kr_relations'))
+  assert.equal(fallbackPrefetchSqls.length, 1)
+  assert.ok(!fallbackPrefetchSqls[0].includes('IN ('))
+
+  // 恰好 1000 条有效数据（KR_SYNC_MAX_ITEMS 边界）不应因末尾追加 kr_sync_state 而误报 413
+  const exactLimitCards = Array.from({ length: KR_SYNC_MAX_ITEMS }, (_, i) => ({
+    id: `exact-limit-${i}`,
+    title: `Exact Limit ${i}`
+  }))
+  const exactRes = await pushKrSync(db, 1, { cards: exactLimitCards })
+  assert.equal(exactRes.ok, true)
+  assert.equal(exactRes.upserted_cards, KR_SYNC_MAX_ITEMS)
+
+  // 超单次条目上限返回 KrSyncLimitError / HTTP 413
+  const tooManyCards = Array.from({ length: KR_SYNC_MAX_ITEMS + 1 }, (_, i) => ({
+    id: `overflow-${i}`,
+    title: `Overflow ${i}`
+  }))
+  await assert.rejects(
+    () => pushKrSync(db, 1, { cards: tooManyCards }),
+    (err: unknown) => err instanceof KrSyncLimitError && err.status === 413
+  )
+
+  const pushResp = await krSyncPushPost({
+    request: new Request('https://nav.example.com/api/kr/sync/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cards: tooManyCards })
+    }),
+    env: { DB: db },
+    params: {},
+    data: { user: { sub: 1 } }
+  } as never)
+  assert.equal(pushResp.status, 413)
+})
+
+test('pushKrSync ON CONFLICT baseline timestamp lock protects concurrent Web verdict and Feynman rating from stale overwrite', async () => {
+  const { db, raw } = createSqliteD1({ enableBatch: true })
+  seedUsers(raw)
+
+  await pushKrSync(db, 1, {
+    cards: [
+      { id: 'race-c1', title: 'C1' },
+      { id: 'race-c2', title: 'C2' }
+    ],
+    relations: [
+      {
+        relation_key: 'race-c1|race-c2|conflict|0',
+        source_card_id: 'race-c1',
+        target_card_id: 'race-c2',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T00:00:00.000Z'
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'race-q1',
+        card_id: 'race-c1',
+        question: 'Q',
+        reference_answer: 'A',
+        attempts: 1,
+        last_rating: 'fuzzy',
+        next_review_at: '2026-12-26T00:00:00.000Z',
+        rating_updated_at: '2026-12-24T00:00:00.000Z'
+      }
+    ]
+  })
+
+  // 包装 db.batch：模拟在预取之后、批量写落库之前，Web 端并发提交了裁决与费曼自评！
+  let injectedConcurrentWebEdit = false
+  const racingDb: KrDb = {
+    prepare: db.prepare.bind(db),
+    async batch(statements) {
+      if (!injectedConcurrentWebEdit) {
+        injectedConcurrentWebEdit = true
+        await updateRelationVerdict(
+          db,
+          1,
+          'race-c1|race-c2|conflict|0',
+          'coexist',
+          '2026-12-24T05:00:00.000Z'
+        )
+        await rateKrFeynmanCard(db, 1, 'race-q1', 'mastered', Date.parse('2026-12-24T05:00:00.000Z'))
+      }
+      return db.batch!(statements)
+    }
+  }
+
+  // Mac 推来较新于 00:00 但早于并发 Web 05:00 的变更（预取时看到的是 00:00）
+  await pushKrSync(racingDb, 1, {
+    relations: [
+      {
+        relation_key: 'race-c1|race-c2|conflict|0',
+        source_card_id: 'race-c1',
+        target_card_id: 'race-c2',
+        relation_type: 'conflict',
+        summary: 'Mac 更新的摘要文本',
+        verdict: 'supersede',
+        verdict_updated_at: '2026-12-24T01:00:00.000Z'
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'race-q1',
+        card_id: 'race-c1',
+        question: 'Mac 更新的题干',
+        reference_answer: 'A',
+        attempts: 9,
+        last_rating: 'missed',
+        next_review_at: '2026-12-24T01:00:00.000Z',
+        rating_updated_at: '2026-12-24T01:00:00.000Z'
+      }
+    ]
+  })
+
+  // 摘要/题干正常更新，但并发 Web 端裁决与费曼评分完好无损！
+  const relAfter = raw
+    .prepare("SELECT summary, verdict, verdict_updated_at FROM kr_relations WHERE relation_key = 'race-c1|race-c2|conflict|0'")
+    .get() as { summary: string; verdict: string; verdict_updated_at: string }
+  assert.equal(relAfter.summary, 'Mac 更新的摘要文本')
+  assert.equal(relAfter.verdict, 'coexist')
+  assert.equal(relAfter.verdict_updated_at, '2026-12-24T05:00:00.000Z')
+
+  const qAfter = raw
+    .prepare("SELECT question, attempts, last_rating, rating_updated_at FROM kr_feynman_cards WHERE quiz_id = 'race-q1'")
+    .get() as { question: string; attempts: number; last_rating: string; rating_updated_at: string }
+  assert.equal(qAfter.question, 'Mac 更新的题干')
+  assert.equal(qAfter.attempts, 2)
+  assert.equal(qAfter.last_rating, 'mastered')
+  assert.equal(qAfter.rating_updated_at, '2026-12-24T05:00:00.000Z')
+})
+
+test('listKrCards excludes raw_excerpt, pushes filters/LIKE/pagination to SQL, and stays under D1 100-param cap', async () => {
+  const { db, raw, stats } = createSqliteD1()
+  seedUsers(raw)
+
+  const cards: Record<string, unknown>[] = []
+  for (let i = 1; i <= 55; i++) {
+    cards.push({
+      id: `pg-${String(i).padStart(2, '0')}`,
+      title: i === 1 ? '100%_特例匹配 Rust 所有权' : `知识卡 #${i}`,
+      source_type: i % 2 === 0 ? 'zhihu' : 'x',
+      domains: [i <= 10 ? '系统架构' : '其他'],
+      one_liner: `摘要 #${i}`,
+      raw_excerpt: 'HUGE_RAW_EXCERPT_'.repeat(300),
+      digested_at: `2026-12-${String((i % 20) + 1).padStart(2, '0')}T12:00:00Z`
+    })
+  }
+  await pushKrSync(db, 1, { cards })
+
+  // 1) 无检索词分页：返回 raw_excerpt=''，且 SQL 不拉取 raw_excerpt / search_text，55 条 >45 分片查冲突不超 100 参数
+  stats.reset()
+  const page1 = await listKrCards(db, 1, { limit: 55, offset: 0 }, Date.parse('2026-12-25T00:00:00Z'))
+  assert.equal(page1.total, 55)
+  assert.equal(page1.cards.length, 55)
+  assert.equal(page1.cards.every((c) => c.raw_excerpt === ''), true)
+  const listSelectSql = stats.preparedSqls.find((s) => s.includes('LIMIT ? OFFSET ?')) || ''
+  assert.ok(!listSelectSql.includes('raw_excerpt'))
+  assert.ok(!listSelectSql.includes('search_text'))
+
+  // 单卡详情仍完整返回 raw_excerpt
+  const detail = await getKrCardDetail(db, 1, 'pg-01')
+  assert.ok(detail && detail.card.raw_excerpt.startsWith('HUGE_RAW_EXCERPT_'))
+
+  // 2) LIKE 特殊字符 % / _ 转义 + 日期区间 + 平台 + 领域下推过滤
+  const filtered = await listKrCards(
+    db,
+    1,
+    {
+      q: '100%_特例',
+      platforms: ['x'],
+      domains: ['系统架构'],
+      date_from: '2026-12-01',
+      date_to: '2026-12-05'
+    },
+    Date.parse('2026-12-25T00:00:00Z')
+  )
+  assert.equal(filtered.total, 1)
+  assert.equal(filtered.cards[0].id, 'pg-01')
+  assert.ok(filtered.cards[0].title_highlight?.includes('<mark>100%_特例</mark>'))
+})
+
+test('listKrCards uses julianday for +08:00 offset, YYYY-MM-DD plain date, space-separated datetime, and invalid timestamp fallback', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  await pushKrSync(db, 1, {
+    cards: [
+      // +08:00 凌晨 02:00（等价于 2026-12-23T18:00:00Z），应被 date_to='2026-12-23' 命中且排在 12:30Z 之前
+      {
+        id: 'ts-plus8',
+        title: '东八区凌晨卡',
+        digested_at: '2026-12-24T02:00:00+08:00',
+        updated_at: '2026-12-24T02:00:00+08:00'
+      },
+      // 空格分隔时间（等价于 2026-12-23T12:30:00Z）
+      {
+        id: 'ts-space',
+        title: '空格分隔时间卡',
+        digested_at: '2026-12-23 12:30:00',
+        updated_at: '2026-12-23 12:30:00'
+      },
+      // 纯日期 YYYY-MM-DD（等价于 2026-12-23T00:00:00Z），不得被 date_from='2026-12-23' 误滤
+      {
+        id: 'ts-plain-date',
+        title: '纯日期卡',
+        digested_at: '2026-12-23',
+        updated_at: '2026-12-23'
+      },
+      // digested_at 非法时回退 updated_at（2026-12-22T20:00:00Z），应在 date_from='2026-12-23' 外
+      {
+        id: 'ts-fallback-updated',
+        title: '回退 updated_at 卡',
+        digested_at: 'not-a-timestamp',
+        updated_at: '2026-12-22T20:00:00Z'
+      },
+      // 均无效时兜底为 0，排在最末且被 date_from 过滤
+      {
+        id: 'ts-invalid-both',
+        title: '双无效时间卡',
+        digested_at: 'invalid-a',
+        updated_at: 'invalid-b'
+      }
+    ]
+  })
+
+  // 1) date_from='2026-12-23' & date_to='2026-12-23'：恰好命中 3 张卡且按真实 UTC 降序排列
+  const dayRes = await listKrCards(
+    db,
+    1,
+    { date_from: '2026-12-23', date_to: '2026-12-23', sort: 'recent' },
+    Date.parse('2026-12-25T00:00:00Z')
+  )
+  assert.equal(dayRes.total, 3)
+  assert.deepEqual(
+    dayRes.cards.map((c) => c.id),
+    ['ts-plus8', 'ts-space', 'ts-plain-date']
+  )
+
+  // 2) 全量无日期筛选时，按真实 UTC 降序且无效时间戳兜底排最后
+  const allRes = await listKrCards(db, 1, { sort: 'recent' }, Date.parse('2026-12-25T00:00:00Z'))
+  assert.deepEqual(
+    allRes.cards.map((c) => c.id),
+    ['ts-plus8', 'ts-space', 'ts-plain-date', 'ts-fallback-updated', 'ts-invalid-both']
+  )
+})
+
+test('listKrConflictsAndRelations fetches only referenced cards without raw_excerpt and getKrOverview aggregates queue via GROUP BY', async () => {
+  const { db, raw, stats } = createSqliteD1()
+  seedUsers(raw)
+
+  // 建 110 张卡，其中 105 张参与关系（>90 验证分片），5 张未参与任何关系
+  const cards = Array.from({ length: 110 }, (_, i) => ({
+    id: `rel-c-${i + 1}`,
+    title: `Rel Card ${i + 1}`,
+    one_liner: `One liner ${i + 1}`,
+    raw_excerpt: 'BIG_EXCERPT_CONTENT'.repeat(100)
+  }))
+  const relations = Array.from({ length: 104 }, (_, i) => ({
+    relation_key: `rel-c-1|rel-c-${i + 2}|conflict|0`,
+    source_card_id: 'rel-c-1',
+    target_card_id: `rel-c-${i + 2}`,
+    relation_type: 'conflict',
+    verdict: 'pending'
+  }))
+  await pushKrSync(db, 1, { cards, relations })
+
+  stats.reset()
+  const conflictList = await listKrConflictsAndRelations(db, 1)
+  assert.equal(conflictList.conflicts.length, 104)
+  assert.equal(conflictList.conflicts[0].source_card.raw_excerpt, '')
+  assert.equal(conflictList.conflicts[0].target_card?.raw_excerpt, '')
+  const cardQueries = stats.preparedSqls.filter((s) => s.includes('FROM kr_cards'))
+  assert.equal(cardQueries.length, 2, '105 referenced cards must be chunked into 2 IN queries (90 + 15)')
+  assert.ok(cardQueries.every((s) => s.includes('id IN (') && !s.includes('raw_excerpt') && !s.includes('search_text')))
+
+  // getKrOverview 队列状态 SQL GROUP BY 聚合验证
+  await pushKrSync(db, 1, {
+    queue_updates: [
+      { url: 'https://example.com/q1', status: 'queued' },
+      { url: 'https://example.com/q2', status: 'fetching' },
+      { url: 'https://example.com/q3', status: 'digesting' },
+      { url: 'https://example.com/q4', status: 'done' },
+      { url: 'https://example.com/q5', status: 'failed' }
+    ]
+  })
+  stats.reset()
+  const ov = await getKrOverview(db, 1)
+  assert.deepEqual(ov.queue_breakdown, { queued: 1, processing: 2, done: 1, failed: 1 })
+  assert.equal(ov.queued_count, 3)
+  assert.ok(stats.preparedSqls.some((s) => s.includes('GROUP BY status')))
+})
+
+test('stale processing queue items (>15min) allow reset-and-retry in utils, service, and KrQueueView/Ruminate error state', async () => {
+  const nowMs = Date.parse('2026-12-24T12:00:00.000Z')
+  const freshTs = new Date(nowMs - KR_QUEUE_STALE_MS + 60_000).toISOString() // 14 分钟前
+  const staleTs = new Date(nowMs - KR_QUEUE_STALE_MS - 1_000).toISOString() // 15 分 1 秒前
+
+  assert.equal(isStaleProcessingQueueItem({ status: 'fetching', updated_at: freshTs }, nowMs), false)
+  assert.equal(isStaleProcessingQueueItem({ status: 'fetching', updated_at: staleTs }, nowMs), true)
+  assert.equal(isStaleProcessingQueueItem({ status: 'digesting', updated_at: staleTs }, nowMs), true)
+  assert.equal(isStaleProcessingQueueItem({ status: 'queued', updated_at: staleTs }, nowMs), false)
+  assert.equal(isStaleProcessingQueueItem({ status: 'done', updated_at: staleTs }, nowMs), false)
+
+  assert.equal(canRetryQueueItem({ status: 'failed', updated_at: freshTs }, nowMs), true)
+  assert.equal(canRetryQueueItem({ status: 'fetching', updated_at: freshTs }, nowMs), false)
+  assert.equal(canRetryQueueItem({ status: 'fetching', updated_at: staleTs }, nowMs), true)
+  assert.equal(canRetryQueueItem({ status: 'digesting', updated_at: staleTs }, nowMs), true)
+
+  // 后端 retryKrQueueItem 支持重置卡在 fetching / digesting 的队列项回 queued
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+  const enq = await enqueueKrUrl(db, 1, { url: 'https://example.com/stuck-fetching' }, staleTs)
+  assert.equal(enq.ok, true)
+  if (!enq.ok) return
+  await pushKrSync(db, 1, {
+    queue_updates: [{ cloud_queue_id: enq.item.id, status: 'fetching', updated_at: staleTs }]
+  })
+  const resetRes = await retryKrQueueItem(db, 1, enq.item.id, new Date(nowMs).toISOString())
+  assert.equal(resetRes.ok, true)
+  if (resetRes.ok) {
+    assert.equal(resetRes.item.status, 'queued')
+    assert.equal(resetRes.item.retries, 1)
+  }
+
+  // Ruminate.vue 概览加载失败时渲染显式错误态与重试按钮，不再静默展示全 0 metrics-strip
+  const ruminatePath = resolve(import.meta.dirname, '../src/components/Ruminate.vue')
+  const ruminateSrc = readFileSync(ruminatePath, 'utf8')
+  const { descriptor } = parseSfc(ruminateSrc, { filename: 'Ruminate.vue' })
+  assert.ok(descriptor.template)
+  const compiled = compileTemplate({
+    source: descriptor.template.content,
+    filename: 'Ruminate.vue',
+    id: 'ruminate-err-test',
+    ssr: false,
+    compilerOptions: { mode: 'function' }
+  })
+  assert.equal(compiled.errors.length, 0)
+  const renderFn = new Function('Vue', compiled.code)(Vue) as Vue.RenderFunction
+
+  const app = Vue.createSSRApp({
+    render: renderFn,
+    components: {
+      'a-button': { template: '<button class="retry-btn"><slot /></button>' },
+      KrLibraryView: { template: '<div />' },
+      KrConflictsView: { template: '<div />' },
+      KrReviewView: { template: '<div />' },
+      KrQueueView: { template: '<div />' }
+    },
+    data() {
+      return {
+        activeTab: 'library',
+        focusedCardId: ''
+      }
+    },
+    computed: {
+      overview: () => null,
+      overviewError: () => true,
+      loadingOverview: () => false,
+      heartbeatLabel: () => '',
+      syncVersion: () => '',
+      tabs: () => [{ key: 'library', label: '知识库', badge: 0 }]
+    },
+    methods: {
+      refreshOverview: () => {},
+      switchTab: () => {},
+      openCardInLibrary: () => {},
+      onSelectCard: () => {}
+    }
+  })
+  const html = await renderToString(app)
+  const doc = new JSDOM(html).window.document
+  assert.ok(doc.querySelector('.overview-error[role="alert"]'), 'should render explicit overview error alert')
+  assert.equal(doc.querySelector('.metrics-strip'), null, 'must not render silent all-zero metrics strip')
+  assert.ok(html.includes('重新加载'))
 })

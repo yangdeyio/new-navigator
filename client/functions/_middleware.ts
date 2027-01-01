@@ -1,13 +1,11 @@
 import { getSessionToken, verifyJwt, json } from './lib/auth.ts'
 import { authenticateKrSync } from './lib/krAuth.ts'
+import { withSecurityHeaders } from './lib/securityHeaders.ts'
 
 const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/auth/register', '/api/auth/config'])
 
-export const onRequest = async (context: MiddlewareContext): Promise<Response> => {
+async function handleApiRequest(context: MiddlewareContext, pathname: string): Promise<Response> {
   const { request, env } = context
-  const { pathname } = new URL(request.url)
-
-  if (!pathname.startsWith('/api/')) return context.next()
 
   if (!env.DB) return json({ error: 'server misconfigured: D1 binding missing' }, 500)
 
@@ -52,4 +50,22 @@ export const onRequest = async (context: MiddlewareContext): Promise<Response> =
 
   context.data.user = payload
   return context.next()
+}
+
+export const onRequest = async (context: MiddlewareContext): Promise<Response> => {
+  const { pathname } = new URL(context.request.url)
+  const isApi = pathname.startsWith('/api/')
+
+  if (!isApi) {
+    const res = await context.next()
+    return withSecurityHeaders(res, false)
+  }
+
+  try {
+    const res = await handleApiRequest(context, pathname)
+    return withSecurityHeaders(res, true)
+  } catch (err) {
+    console.error('[api] unhandled error:', err)
+    return withSecurityHeaders(json({ error: '服务器内部错误，请稍后再试' }, 500), true)
+  }
 }
