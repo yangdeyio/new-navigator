@@ -2177,6 +2177,15 @@ test('pushKrSync uses 90-chunked IN prefetch for <=270 keys, falls back above 27
   assert.equal(fallbackPrefetchSqls.length, 1)
   assert.ok(!fallbackPrefetchSqls[0].includes('IN ('))
 
+  // 恰好 1000 条有效数据（KR_SYNC_MAX_ITEMS 边界）不应因末尾追加 kr_sync_state 而误报 413
+  const exactLimitCards = Array.from({ length: KR_SYNC_MAX_ITEMS }, (_, i) => ({
+    id: `exact-limit-${i}`,
+    title: `Exact Limit ${i}`
+  }))
+  const exactRes = await pushKrSync(db, 1, { cards: exactLimitCards })
+  assert.equal(exactRes.ok, true)
+  assert.equal(exactRes.upserted_cards, KR_SYNC_MAX_ITEMS)
+
   // 超单次条目上限返回 KrSyncLimitError / HTTP 413
   const tooManyCards = Array.from({ length: KR_SYNC_MAX_ITEMS + 1 }, (_, i) => ({
     id: `overflow-${i}`,
@@ -2272,7 +2281,7 @@ test('pushKrSync ON CONFLICT baseline timestamp lock protects concurrent Web ver
         card_id: 'race-c1',
         question: 'Mac 更新的题干',
         reference_answer: 'A',
-        attempts: 2,
+        attempts: 9,
         last_rating: 'missed',
         next_review_at: '2026-12-24T01:00:00.000Z',
         rating_updated_at: '2026-12-24T01:00:00.000Z'
@@ -2345,6 +2354,71 @@ test('listKrCards excludes raw_excerpt, pushes filters/LIKE/pagination to SQL, a
   assert.equal(filtered.total, 1)
   assert.equal(filtered.cards[0].id, 'pg-01')
   assert.ok(filtered.cards[0].title_highlight?.includes('<mark>100%_特例</mark>'))
+})
+
+test('listKrCards uses julianday for +08:00 offset, YYYY-MM-DD plain date, space-separated datetime, and invalid timestamp fallback', async () => {
+  const { db, raw } = createSqliteD1()
+  seedUsers(raw)
+
+  await pushKrSync(db, 1, {
+    cards: [
+      // +08:00 凌晨 02:00（等价于 2026-12-23T18:00:00Z），应被 date_to='2026-12-23' 命中且排在 12:30Z 之前
+      {
+        id: 'ts-plus8',
+        title: '东八区凌晨卡',
+        digested_at: '2026-12-24T02:00:00+08:00',
+        updated_at: '2026-12-24T02:00:00+08:00'
+      },
+      // 空格分隔时间（等价于 2026-12-23T12:30:00Z）
+      {
+        id: 'ts-space',
+        title: '空格分隔时间卡',
+        digested_at: '2026-12-23 12:30:00',
+        updated_at: '2026-12-23 12:30:00'
+      },
+      // 纯日期 YYYY-MM-DD（等价于 2026-12-23T00:00:00Z），不得被 date_from='2026-12-23' 误滤
+      {
+        id: 'ts-plain-date',
+        title: '纯日期卡',
+        digested_at: '2026-12-23',
+        updated_at: '2026-12-23'
+      },
+      // digested_at 非法时回退 updated_at（2026-12-22T20:00:00Z），应在 date_from='2026-12-23' 外
+      {
+        id: 'ts-fallback-updated',
+        title: '回退 updated_at 卡',
+        digested_at: 'not-a-timestamp',
+        updated_at: '2026-12-22T20:00:00Z'
+      },
+      // 均无效时兜底为 0，排在最末且被 date_from 过滤
+      {
+        id: 'ts-invalid-both',
+        title: '双无效时间卡',
+        digested_at: 'invalid-a',
+        updated_at: 'invalid-b'
+      }
+    ]
+  })
+
+  // 1) date_from='2026-12-23' & date_to='2026-12-23'：恰好命中 3 张卡且按真实 UTC 降序排列
+  const dayRes = await listKrCards(
+    db,
+    1,
+    { date_from: '2026-12-23', date_to: '2026-12-23', sort: 'recent' },
+    Date.parse('2026-12-25T00:00:00Z')
+  )
+  assert.equal(dayRes.total, 3)
+  assert.deepEqual(
+    dayRes.cards.map((c) => c.id),
+    ['ts-plus8', 'ts-space', 'ts-plain-date']
+  )
+
+  // 2) 全量无日期筛选时，按真实 UTC 降序且无效时间戳兜底排最后
+  const allRes = await listKrCards(db, 1, { sort: 'recent' }, Date.parse('2026-12-25T00:00:00Z'))
+  assert.deepEqual(
+    allRes.cards.map((c) => c.id),
+    ['ts-plus8', 'ts-space', 'ts-plain-date', 'ts-fallback-updated', 'ts-invalid-both']
+  )
 })
 
 test('listKrConflictsAndRelations fetches only referenced cards without raw_excerpt and getKrOverview aggregates queue via GROUP BY', async () => {

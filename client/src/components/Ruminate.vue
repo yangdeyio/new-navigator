@@ -401,25 +401,7 @@ export default defineComponent({
     padding: 16px 14px 36px;
   }
 
-  .overview-error {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  border-color: var(--negative);
-  background: var(--negative-bg);
-  color: var(--negative);
-  font-size: 13.5px;
-
-  &.compact {
-    padding: 8px 14px;
-    font-size: 12.5px;
-  }
-}
-
-.metrics-strip {
+  .metrics-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 

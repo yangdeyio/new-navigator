@@ -1184,6 +1184,13 @@ export async function pushKrSync(
     }
   }
 
+  // 写语句上限按业务数据语句计（在追加末尾 1 条 kr_sync_state 元数据 upsert 前校验，避免恰好 1000 条有效数据误报 413）
+  if (writeStatements.length > KR_SYNC_MAX_WRITE_STATEMENTS) {
+    throw new KrSyncLimitError(
+      `单次同步写语句数超限（${writeStatements.length} > ${KR_SYNC_MAX_WRITE_STATEMENTS}），请分批推送`
+    )
+  }
+
   const macHeartbeatAt = asString(payload.heartbeat_at).trim() || serverTime
   const macVersion = asString(payload.mac_version).trim()
 
@@ -1199,12 +1206,6 @@ export async function pushKrSync(
       )
       .bind(userId, serverTime, macHeartbeatAt, macVersion)
   )
-
-  if (writeStatements.length > KR_SYNC_MAX_WRITE_STATEMENTS) {
-    throw new KrSyncLimitError(
-      `单次同步写语句数超限（${writeStatements.length} > ${KR_SYNC_MAX_WRITE_STATEMENTS}），请分批推送`
-    )
-  }
 
   await executeWriteStatements(db, writeStatements)
 
@@ -1371,13 +1372,18 @@ export async function listKrCards(
     whereParams.push(...domainFilters)
   }
 
+  // 统一使用 SQLite julianday(...) 解析 digested_at / updated_at（兼容 +08:00 偏移、纯日期 YYYY-MM-DD、空格分隔时间，
+  // 无效或空时间戳兜底为 0），避免原始字符串比较导致时区/格式漏筛与排序错位
+  const cardTsJulianExpr =
+    "COALESCE(julianday(NULLIF(digested_at, '')), julianday(NULLIF(updated_at, '')), 0)"
+
   if (effectiveMinMs !== null) {
-    whereClauses.push("COALESCE(NULLIF(digested_at, ''), updated_at) >= ?")
+    whereClauses.push(`${cardTsJulianExpr} >= julianday(?)`)
     whereParams.push(new Date(effectiveMinMs).toISOString())
   }
 
   if (toMs !== null) {
-    whereClauses.push("COALESCE(NULLIF(digested_at, ''), updated_at) < ?")
+    whereClauses.push(`${cardTsJulianExpr} < julianday(?)`)
     whereParams.push(new Date(toMs + 1).toISOString())
   }
 
@@ -1409,7 +1415,7 @@ export async function listKrCards(
   const offset = Math.max(query.offset ?? 0, 0)
 
   const orderParams: unknown[] = []
-  let orderSql = "COALESCE(NULLIF(digested_at, ''), updated_at) DESC, id DESC"
+  let orderSql = `${cardTsJulianExpr} DESC, id DESC`
   if (sortMode === 'conflicts') {
     orderSql = `(
       SELECT COUNT(*)
@@ -1428,7 +1434,7 @@ export async function listKrCards(
       WHERE r.user_id = kr_cards.user_id
         AND r.relation_type = 'conflict'
         AND (r.source_card_id = kr_cards.id OR r.target_card_id = kr_cards.id)
-    ) DESC, COALESCE(NULLIF(digested_at, ''), updated_at) DESC, id DESC`
+    ) DESC, ${cardTsJulianExpr} DESC, id DESC`
   } else if (sortMode === 'relevance' && terms.length > 0) {
     const scoreTerms = terms.slice(0, MAX_SQL_RELEVANCE_TERMS)
     const scoreExprs: string[] = []
@@ -1439,7 +1445,7 @@ export async function listKrCards(
       scoreExprs.push("(CASE WHEN LOWER(one_liner) LIKE ? ESCAPE '\\' THEN 6 ELSE 0 END)")
       orderParams.push(pattern)
     }
-    orderSql = `(${scoreExprs.join(' + ')}) DESC, COALESCE(NULLIF(digested_at, ''), updated_at) DESC, id DESC`
+    orderSql = `(${scoreExprs.join(' + ')}) DESC, ${cardTsJulianExpr} DESC, id DESC`
   }
 
   // 无检索词时连 search_text 也一并排除；有检索词时仅取 search_text 供当前页片段高亮，始终排除 raw_excerpt
@@ -1521,7 +1527,7 @@ export async function listKrCards(
     const dto = mapCardRow(row, activeConflicts)
     dto.conflict_count = Math.max(liveConflicts, activeConflicts)
 
-    const cardTs = parseUtcTimestampMs(dto.digested_at || dto.updated_at) ?? 0
+    const cardTs = parseUtcTimestampMs(dto.digested_at) ?? parseUtcTimestampMs(dto.updated_at) ?? 0
     const haystack =
       row.search_text || `${dto.title}\n${dto.one_liner}\n${dto.domains.join(' ')}\n${dto.tags.join(' ')}`
 
