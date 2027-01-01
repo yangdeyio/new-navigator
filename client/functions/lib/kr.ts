@@ -2,6 +2,11 @@
 // URL 协议安全与规范化、平台识别、UTC 时间戳比对（LWW）、安全 <mark> 高亮、费曼复习调度
 
 // 最小 D1 子集结构接口，兼容 Workers D1Database 与 Node 侧单测替身
+export interface KrDbBatchResult<T = unknown> {
+  results?: T[]
+  meta?: { changes?: number }
+}
+
 export interface KrDbStatement {
   first<T = unknown>(): Promise<T | null>
   all<T = unknown>(): Promise<{ results?: T[] }>
@@ -12,6 +17,7 @@ export interface KrDb {
   prepare(sql: string): {
     bind(...values: unknown[]): KrDbStatement
   }
+  batch?<T = unknown>(statements: KrDbStatement[]): Promise<KrDbBatchResult<T>[]>
 }
 
 export type KrSourceType =

@@ -22,9 +22,12 @@ import {
   readJsonObject,
   sanitizeHttpUrl,
   tokenizeSearchQuery,
-  type KrDb
+  type KrDb,
+  type KrDbBatchResult,
+  type KrDbStatement
 } from '../functions/lib/kr.ts'
 import {
+  KR_SYNC_BATCH_SIZE,
   enqueueKrUrl,
   getKrCardDetail,
   getKrOverview,
@@ -39,8 +42,23 @@ import {
 } from '../functions/lib/krService.ts'
 import { parseHighlightSegments, safeHttpHref } from '../src/utils/krClient.ts'
 
+interface SqliteD1Stats {
+  firstCalls: number
+  allCalls: number
+  runCalls: number
+  batchCalls: number
+  batchSizes: number[]
+  totalRoundTrips: number
+  reset(): void
+}
+
 // 轻量 KrDb 适配器，基于 Node 24 原生 node:sqlite 执行真实迁移与 SQL
-function createSqliteD1(): { db: KrDb; raw: DatabaseSync } {
+function createSqliteD1(options: { enableBatch?: boolean } = {}): {
+  db: KrDb
+  raw: DatabaseSync
+  stats: SqliteD1Stats
+} {
+  const { enableBatch = true } = options
   const raw = new DatabaseSync(':memory:')
   raw.exec('PRAGMA foreign_keys = ON;')
 
@@ -55,8 +73,27 @@ function createSqliteD1(): { db: KrDb; raw: DatabaseSync } {
     raw.exec(readFileSync(resolve(migrationsDir, file), 'utf8'))
   }
 
+  const stats: SqliteD1Stats = {
+    firstCalls: 0,
+    allCalls: 0,
+    runCalls: 0,
+    batchCalls: 0,
+    batchSizes: [],
+    totalRoundTrips: 0,
+    reset() {
+      this.firstCalls = 0
+      this.allCalls = 0
+      this.runCalls = 0
+      this.batchCalls = 0
+      this.batchSizes = []
+      this.totalRoundTrips = 0
+    }
+  }
+
+  const statementMeta = new WeakMap<KrDbStatement, { sql: string; bound: unknown[] }>()
+
   function makePrepared(sql: string, bound: unknown[] = []) {
-    return {
+    const stmtObj = {
       bind(...values: unknown[]) {
         // 模拟 Cloudflare D1 单条 SQL 最多 100 个绑定参数的硬上限
         if (values.length > 100) {
@@ -65,21 +102,29 @@ function createSqliteD1(): { db: KrDb; raw: DatabaseSync } {
         return makePrepared(sql, values)
       },
       async first<T = Record<string, unknown>>(): Promise<T | null> {
+        stats.firstCalls++
+        stats.totalRoundTrips++
         const stmt = raw.prepare(sql)
         const row = stmt.get(...(bound as never[]))
         return (row as T | undefined) ?? null
       },
       async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+        stats.allCalls++
+        stats.totalRoundTrips++
         const stmt = raw.prepare(sql)
         const rows = stmt.all(...(bound as never[]))
         return { results: rows as T[] }
       },
       async run(): Promise<{ meta: { changes: number } }> {
+        stats.runCalls++
+        stats.totalRoundTrips++
         const stmt = raw.prepare(sql)
         const info = stmt.run(...(bound as never[]))
         return { meta: { changes: Number(info.changes ?? 0) } }
       }
     }
+    statementMeta.set(stmtObj, { sql, bound })
+    return stmtObj
   }
 
   const db: KrDb = {
@@ -88,7 +133,33 @@ function createSqliteD1(): { db: KrDb; raw: DatabaseSync } {
     }
   }
 
-  return { db, raw }
+  if (enableBatch) {
+    db.batch = async <T = unknown>(statements: KrDbStatement[]): Promise<KrDbBatchResult<T>[]> => {
+      stats.batchCalls++
+      stats.batchSizes.push(statements.length)
+      stats.totalRoundTrips++
+      const results: KrDbBatchResult<T>[] = []
+      raw.exec('BEGIN')
+      try {
+        for (const stmt of statements) {
+          const meta = statementMeta.get(stmt)
+          if (!meta) {
+            throw new Error('Unknown statement passed to sqlite batch adapter')
+          }
+          const compiled = raw.prepare(meta.sql)
+          const info = compiled.run(...(meta.bound as never[]))
+          results.push({ results: [], meta: { changes: Number(info.changes ?? 0) } })
+        }
+        raw.exec('COMMIT')
+      } catch (err) {
+        raw.exec('ROLLBACK')
+        throw err
+      }
+      return results
+    }
+  }
+
+  return { db, raw, stats }
 }
 
 function seedUsers(raw: DatabaseSync) {
@@ -1425,4 +1496,512 @@ test('same card pair supports |0 and |1 multi-relations and sub-second UTC times
   const r1 = list.conflicts.find((c) => c.relation_key === 'pair-a|pair-b|conflict|1')
   assert.equal(r0?.verdict, 'coexist')
   assert.equal(r1?.verdict, 'pending')
+})
+
+// ============================================================
+// 10. pushKrSync D1 批量化（消除 N+1、分块提交、LWW 一致性与无 batch 回退）
+// ============================================================
+
+test('pushKrSync uses bulk prefetch and db.batch() to keep 9 cards + 45 relations + 18 feynman_cards within <= 6 D1 round-trips', async () => {
+  const { db, raw, stats } = createSqliteD1({ enableBatch: true })
+  seedUsers(raw)
+
+  const cards: Record<string, unknown>[] = []
+  for (let i = 1; i <= 9; i++) {
+    cards.push({
+      id: `prod-card-${i}`,
+      title: `生产压测卡 #${i}`,
+      source_url: `https://example.com/card/${i}`,
+      source_type: 'web',
+      digested_at: '2026-12-24T00:00:00.000Z',
+      domains: ['系统设计'],
+      one_liner: `核心机制摘要 #${i}`,
+      raw_excerpt: 'A'.repeat(1500)
+    })
+  }
+
+  const relations: Record<string, unknown>[] = []
+  for (let i = 0; i < 45; i++) {
+    const src = `prod-card-${(i % 9) + 1}`
+    const tgt = `prod-card-${((i + 1) % 9) + 1}`
+    relations.push({
+      relation_key: `${src}|${tgt}|complement|${i}`,
+      source_card_id: src,
+      target_card_id: tgt,
+      relation_type: 'complement',
+      summary: `关系 #${i}`,
+      verdict: 'pending',
+      verdict_updated_at: '2026-12-24T00:00:00.000Z'
+    })
+  }
+
+  const feynmanCards: Record<string, unknown>[] = []
+  for (let i = 1; i <= 18; i++) {
+    feynmanCards.push({
+      quiz_id: `prod-quiz-${i}`,
+      card_id: `prod-card-${((i - 1) % 9) + 1}`,
+      question: `费曼问题 #${i}`,
+      reference_answer: `参考答案 #${i}`,
+      rubric: ['要点 A', '要点 B']
+    })
+  }
+
+  stats.reset()
+  const serverTime = '2026-12-24T12:00:00.000Z'
+  const res = await pushKrSync(
+    db,
+    1,
+    {
+      heartbeat_at: serverTime,
+      mac_version: '0.3.0',
+      cards,
+      relations,
+      feynman_cards: feynmanCards
+    },
+    serverTime
+  )
+
+  assert.equal(res.ok, true)
+  assert.equal(res.upserted_cards, 9)
+  assert.equal(res.upserted_relations, 45)
+  assert.equal(res.upserted_feynman, 18)
+  assert.equal(res.updated_queue, 0)
+  assert.equal(res.server_time, serverTime)
+
+  // 9 + 45 + 18 + 1(kr_sync_state) = 73 条写语句 -> 2 次 batch([50, 23]) + 2 次预取 SELECT = 4 次往返（原实现为 136+ 次）
+  assert.equal(stats.firstCalls, 0)
+  assert.equal(stats.runCalls, 0)
+  assert.equal(stats.allCalls, 2)
+  assert.equal(stats.batchCalls, 2)
+  assert.deepEqual(stats.batchSizes, [KR_SYNC_BATCH_SIZE, 23])
+  assert.equal(stats.totalRoundTrips, 4)
+  assert.ok(stats.totalRoundTrips <= 6)
+
+  // 验证落库完整
+  assert.equal((raw.prepare('SELECT COUNT(*) AS c FROM kr_cards WHERE user_id = 1').get() as { c: number }).c, 9)
+  assert.equal(
+    (raw.prepare('SELECT COUNT(*) AS c FROM kr_relations WHERE user_id = 1').get() as { c: number }).c,
+    45
+  )
+  assert.equal(
+    (raw.prepare('SELECT COUNT(*) AS c FROM kr_feynman_cards WHERE user_id = 1').get() as { c: number }).c,
+    18
+  )
+
+  // 空 relations/feynman_cards/queue_updates 时不发任何多余预取 SELECT
+  stats.reset()
+  await pushKrSync(
+    db,
+    1,
+    {
+      cards: [{ id: 'prod-card-1', title: '仅更新单卡' }]
+    },
+    '2026-12-24T12:05:00.000Z'
+  )
+  assert.equal(stats.allCalls, 0)
+  assert.equal(stats.firstCalls, 0)
+  assert.equal(stats.batchCalls, 1)
+  assert.deepEqual(stats.batchSizes, [2]) // 1 card + 1 kr_sync_state
+  assert.equal(stats.totalRoundTrips, 1)
+})
+
+test('pushKrSync batch prefetch preserves LWW semantics (local newer, cloud newer, equal sub-second, and in-batch duplicate keys)', async () => {
+  const { db, raw, stats } = createSqliteD1({ enableBatch: true })
+  seedUsers(raw)
+
+  await pushKrSync(db, 1, {
+    cards: [
+      { id: 'c1', title: 'C1' },
+      { id: 'c2', title: 'C2' }
+    ],
+    relations: [
+      {
+        relation_key: 'rel-cloud-newer',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'coexist',
+        verdict_updated_at: '2026-12-24T10:00:00.789Z'
+      },
+      {
+        relation_key: 'rel-local-newer',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'coexist',
+        verdict_updated_at: '2026-12-24T10:00:00.200Z'
+      },
+      {
+        relation_key: 'rel-equal-ts',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'coexist',
+        verdict_updated_at: '2026-12-24T10:00:00.789Z'
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'q-cloud-newer',
+        card_id: 'c1',
+        question: 'Q1',
+        reference_answer: 'A1',
+        attempts: 3,
+        last_rating: 'mastered',
+        next_review_at: '2026-12-31T10:00:00.789Z',
+        rating_updated_at: '2026-12-24T10:00:00.789Z'
+      },
+      {
+        quiz_id: 'q-local-newer',
+        card_id: 'c1',
+        question: 'Q2',
+        reference_answer: 'A2',
+        attempts: 1,
+        last_rating: 'fuzzy',
+        next_review_at: '2026-12-26T10:00:00.200Z',
+        rating_updated_at: '2026-12-24T10:00:00.200Z'
+      },
+      {
+        quiz_id: 'q-equal-ts',
+        card_id: 'c1',
+        question: 'Q3',
+        reference_answer: 'A3',
+        attempts: 2,
+        last_rating: 'mastered',
+        next_review_at: '2026-12-31T10:00:00.789Z',
+        rating_updated_at: '2026-12-24T10:00:00.789Z'
+      }
+    ]
+  })
+
+  stats.reset()
+  await pushKrSync(db, 1, {
+    relations: [
+      // 云端更新（.789Z > .788Z）-> 保留云端 coexist
+      {
+        relation_key: 'rel-cloud-newer',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'supersede',
+        verdict_updated_at: '2026-12-24T10:00:00.788Z'
+      },
+      // 本地严格更新（.790Z > .200Z）-> 覆写为 supersede
+      {
+        relation_key: 'rel-local-newer',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'supersede',
+        verdict_updated_at: '2026-12-24T10:00:00.790Z'
+      },
+      // 同时间戳（+08:00 等价于 .789Z）-> 保留云端 coexist
+      {
+        relation_key: 'rel-equal-ts',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T18:00:00.789000+08:00'
+      },
+      // 同批次重复 key：先新后旧 -> 必须保留较新的 supersede
+      {
+        relation_key: 'rel-dup-in-batch',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'supersede',
+        verdict_updated_at: '2026-12-24T11:00:00.000Z'
+      },
+      {
+        relation_key: 'rel-dup-in-batch',
+        source_card_id: 'c1',
+        target_card_id: 'c2',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T10:59:59.999Z'
+      }
+    ],
+    feynman_cards: [
+      // 云端更新 -> 保留云端 mastered / attempts=3
+      {
+        quiz_id: 'q-cloud-newer',
+        card_id: 'c1',
+        question: 'Q1',
+        reference_answer: 'A1',
+        attempts: 1,
+        last_rating: 'missed',
+        next_review_at: '2026-12-24T10:00:00.500Z',
+        rating_updated_at: '2026-12-24T10:00:00.500Z'
+      },
+      // 本地严格更新（.790Z > .200Z）-> 覆写为 mastered / attempts=2
+      {
+        quiz_id: 'q-local-newer',
+        card_id: 'c1',
+        question: 'Q2',
+        reference_answer: 'A2',
+        attempts: 2,
+        last_rating: 'mastered',
+        next_review_at: '2026-12-31T10:00:00.790Z',
+        rating_updated_at: '2026-12-24T10:00:00.790Z'
+      },
+      // 同时间戳 -> 保留云端 mastered / attempts=2
+      {
+        quiz_id: 'q-equal-ts',
+        card_id: 'c1',
+        question: 'Q3',
+        reference_answer: 'A3',
+        attempts: 0,
+        last_rating: 'missed',
+        next_review_at: '2026-12-24T10:00:00.789Z',
+        rating_updated_at: '2026-12-24T18:00:00.789000+08:00'
+      },
+      // 同批次重复 quiz_id：先新后旧 -> 必须保留较新的 mastered / attempts=4
+      {
+        quiz_id: 'q-dup-in-batch',
+        card_id: 'c1',
+        question: 'Q4',
+        reference_answer: 'A4',
+        attempts: 4,
+        last_rating: 'mastered',
+        next_review_at: '2026-12-31T11:00:00.000Z',
+        rating_updated_at: '2026-12-24T11:00:00.000Z'
+      },
+      {
+        quiz_id: 'q-dup-in-batch',
+        card_id: 'c1',
+        question: 'Q4',
+        reference_answer: 'A4',
+        attempts: 1,
+        last_rating: 'missed',
+        next_review_at: '2026-12-24T10:00:00.000Z',
+        rating_updated_at: '2026-12-24T10:00:00.000Z'
+      }
+    ]
+  })
+
+  // 2 次预取 + 1 次 batch（11 条写语句）
+  assert.equal(stats.allCalls, 2)
+  assert.equal(stats.batchCalls, 1)
+  assert.equal(stats.totalRoundTrips, 3)
+
+  const getRel = (key: string) => ({
+    ...(raw
+      .prepare('SELECT verdict, verdict_updated_at FROM kr_relations WHERE user_id = 1 AND relation_key = ?')
+      .get(key) as { verdict: string; verdict_updated_at: string })
+  })
+
+  assert.deepEqual(getRel('rel-cloud-newer'), {
+    verdict: 'coexist',
+    verdict_updated_at: '2026-12-24T10:00:00.789Z'
+  })
+  assert.deepEqual(getRel('rel-local-newer'), {
+    verdict: 'supersede',
+    verdict_updated_at: '2026-12-24T10:00:00.790Z'
+  })
+  assert.deepEqual(getRel('rel-equal-ts'), {
+    verdict: 'coexist',
+    verdict_updated_at: '2026-12-24T10:00:00.789Z'
+  })
+  assert.deepEqual(getRel('rel-dup-in-batch'), {
+    verdict: 'supersede',
+    verdict_updated_at: '2026-12-24T11:00:00.000Z'
+  })
+
+  const getQuiz = (id: string) => ({
+    ...(raw
+      .prepare(
+        'SELECT attempts, last_rating, rating_updated_at FROM kr_feynman_cards WHERE user_id = 1 AND quiz_id = ?'
+      )
+      .get(id) as { attempts: number; last_rating: string; rating_updated_at: string })
+  })
+
+  assert.deepEqual(getQuiz('q-cloud-newer'), {
+    attempts: 3,
+    last_rating: 'mastered',
+    rating_updated_at: '2026-12-24T10:00:00.789Z'
+  })
+  assert.deepEqual(getQuiz('q-local-newer'), {
+    attempts: 2,
+    last_rating: 'mastered',
+    rating_updated_at: '2026-12-24T10:00:00.790Z'
+  })
+  assert.deepEqual(getQuiz('q-equal-ts'), {
+    attempts: 2,
+    last_rating: 'mastered',
+    rating_updated_at: '2026-12-24T10:00:00.789Z'
+  })
+  assert.deepEqual(getQuiz('q-dup-in-batch'), {
+    attempts: 4,
+    last_rating: 'mastered',
+    rating_updated_at: '2026-12-24T11:00:00.000Z'
+  })
+})
+
+test('pushKrSync chunks writes beyond KR_SYNC_BATCH_SIZE and falls back to sequential stmt.run() when db.batch is absent', async () => {
+  // 1) 超阈值分块提交：60 cards + 45 relations + 19 feynman_cards + 1 sync_state = 125 条写语句 -> [50, 50, 25]
+  const batched = createSqliteD1({ enableBatch: true })
+  seedUsers(batched.raw)
+
+  const cards: Record<string, unknown>[] = []
+  for (let i = 1; i <= 60; i++) {
+    cards.push({ id: `chunk-card-${i}`, title: `Chunk Card ${i}` })
+  }
+  const relations: Record<string, unknown>[] = []
+  for (let i = 1; i <= 45; i++) {
+    relations.push({
+      relation_key: `chunk-card-1|chunk-card-${i + 1}|complement|0`,
+      source_card_id: 'chunk-card-1',
+      target_card_id: `chunk-card-${i + 1}`,
+      relation_type: 'complement',
+      summary: `Chunk Rel ${i}`
+    })
+  }
+  const feynmanCards: Record<string, unknown>[] = []
+  for (let i = 1; i <= 19; i++) {
+    feynmanCards.push({
+      quiz_id: `chunk-quiz-${i}`,
+      card_id: `chunk-card-${i}`,
+      question: `Q${i}`,
+      reference_answer: `A${i}`
+    })
+  }
+
+  batched.stats.reset()
+  const chunkRes = await pushKrSync(batched.db, 1, {
+    cards,
+    relations,
+    feynman_cards: feynmanCards
+  })
+  assert.equal(chunkRes.upserted_cards, 60)
+  assert.equal(chunkRes.upserted_relations, 45)
+  assert.equal(chunkRes.upserted_feynman, 19)
+  assert.equal(batched.stats.allCalls, 2)
+  assert.equal(batched.stats.batchCalls, 3)
+  assert.deepEqual(batched.stats.batchSizes, [KR_SYNC_BATCH_SIZE, KR_SYNC_BATCH_SIZE, 25])
+  assert.equal(batched.stats.runCalls, 0)
+  assert.equal(batched.stats.totalRoundTrips, 5)
+  assert.equal(
+    (batched.raw.prepare('SELECT COUNT(*) AS c FROM kr_cards WHERE user_id = 1').get() as { c: number }).c,
+    60
+  )
+
+  // 2) 无 db.batch() 时的逐条回退路径（兼容老的单测替身）
+  const fallback = createSqliteD1({ enableBatch: false })
+  seedUsers(fallback.raw)
+  assert.equal(fallback.db.batch, undefined)
+
+  fallback.raw.exec(`
+    INSERT INTO collections (id, user_id, href, title, is_read)
+      VALUES (501, 1, 'https://example.com/fallback-item', 'Fallback Article', 0);
+  `)
+
+  fallback.stats.reset()
+  const fbRes = await pushKrSync(
+    fallback.db,
+    1,
+    {
+      cards: [
+        { id: 'fb-c1', title: 'Fallback C1' },
+        { id: 'fb-c2', title: 'Fallback C2' }
+      ],
+      relations: [
+        {
+          relation_key: 'fb-c1|fb-c2|conflict|0',
+          source_card_id: 'fb-c1',
+          target_card_id: 'fb-c2',
+          relation_type: 'conflict',
+          verdict: 'coexist',
+          verdict_updated_at: '2026-12-24T01:00:00.000Z'
+        }
+      ],
+      feynman_cards: [
+        {
+          quiz_id: 'fb-q1',
+          card_id: 'fb-c1',
+          question: 'Fallback Q1',
+          reference_answer: 'Fallback A1',
+          attempts: 1,
+          last_rating: 'fuzzy',
+          rating_updated_at: '2026-12-24T01:00:00.000Z'
+        }
+      ],
+      queue_updates: [
+        // 同 URL 连续两次更新（先入队再完成），验证内存状态跟踪与 collection is_read 回标
+        {
+          url: 'https://example.com/fallback-item',
+          status: 'queued',
+          collection_id: 501,
+          updated_at: '2026-12-24T00:50:00.000Z'
+        },
+        {
+          url: 'https://example.com/fallback-item',
+          status: 'done',
+          card_id: 'fb-c1',
+          updated_at: '2026-12-24T01:00:00.000Z'
+        }
+      ]
+    },
+    '2026-12-24T01:00:00.000Z'
+  )
+
+  assert.equal(fbRes.ok, true)
+  assert.equal(fbRes.upserted_cards, 2)
+  assert.equal(fbRes.upserted_relations, 1)
+  assert.equal(fbRes.upserted_feynman, 1)
+  assert.equal(fbRes.updated_queue, 2)
+  assert.equal(fallback.stats.batchCalls, 0)
+  assert.equal(fallback.stats.firstCalls, 0)
+  // 4 次预取（relations + feynman + queue + collections）
+  assert.equal(fallback.stats.allCalls, 4)
+  // 2 cards + 1 relation + 1 feynman + 2 queue + 1 collection is_read + 1 sync_state = 8 次逐条 run()
+  assert.equal(fallback.stats.runCalls, 8)
+
+  const fbQueue = {
+    ...(fallback.raw
+      .prepare("SELECT status, card_id, collection_id FROM kr_queue WHERE user_id = 1 AND normalized_url = 'https://example.com/fallback-item'")
+      .get() as { status: string; card_id: string; collection_id: number })
+  }
+  assert.deepEqual(fbQueue, { status: 'done', card_id: 'fb-c1', collection_id: 501 })
+
+  const fbCol = fallback.raw
+    .prepare('SELECT is_read FROM collections WHERE id = 501')
+    .get() as { is_read: number }
+  assert.equal(fbCol.is_read, 1)
+
+  // 回退路径下二次推送更旧时间戳依然严格执行 LWW 保护
+  await pushKrSync(fallback.db, 1, {
+    relations: [
+      {
+        relation_key: 'fb-c1|fb-c2|conflict|0',
+        source_card_id: 'fb-c1',
+        target_card_id: 'fb-c2',
+        relation_type: 'conflict',
+        verdict: 'pending',
+        verdict_updated_at: '2026-12-24T00:30:00.000Z'
+      }
+    ],
+    feynman_cards: [
+      {
+        quiz_id: 'fb-q1',
+        card_id: 'fb-c1',
+        question: 'Fallback Q1',
+        reference_answer: 'Fallback A1',
+        attempts: 0,
+        last_rating: 'missed',
+        rating_updated_at: '2026-12-24T00:30:00.000Z'
+      }
+    ]
+  })
+
+  const fbRel = fallback.raw
+    .prepare("SELECT verdict FROM kr_relations WHERE relation_key = 'fb-c1|fb-c2|conflict|0'")
+    .get() as { verdict: string }
+  assert.equal(fbRel.verdict, 'coexist')
+  const fbQuiz = {
+    ...(fallback.raw
+      .prepare("SELECT attempts, last_rating FROM kr_feynman_cards WHERE quiz_id = 'fb-q1'")
+      .get() as { attempts: number; last_rating: string })
+  }
+  assert.deepEqual(fbQuiz, { attempts: 1, last_rating: 'fuzzy' })
 })
